@@ -1633,7 +1633,7 @@ def biased_grouped_topk_impl(
             else topk_weights[:, :-1].sum(dim=-1, keepdim=True, dtype=torch.float32)
         )
         topk_weights = topk_weights / (topk_weights_sum + _RENORMALIZE_SUM_EPSILON)
-        if apply_routed_scaling_factor_on_output:
+        if apply_routed_scaling_factor_on_output and routed_scaling_factor is not None:
             topk_weights *= routed_scaling_factor
 
     topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
@@ -1996,7 +1996,15 @@ def biased_grouped_topk_gpu(
             True,
             apply_routed_scaling_factor_on_output,
         )
-    elif _use_lightop:
+    elif (
+        _use_lightop
+        and renormalize
+        and routed_scaling_factor is not None
+        and gating_output.is_cuda
+        and gating_output.is_contiguous()
+        and correction_bias.is_cuda
+        and correction_bias.is_contiguous()
+    ):
         # Match LightOp's supported_group1 and the DeepEP ID dtype. Preserve
         # int32 for EPLB and the DeepEP capture buffer. Keep padded calls on
         # the native postprocess even when LightOp postprocessing is enabled.
