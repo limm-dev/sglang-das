@@ -1583,9 +1583,12 @@ def biased_grouped_topk_impl(
     scores = gating_output.sigmoid()
     num_token = scores.shape[0]
     num_experts = scores.shape[1]
-    scores_for_choice = scores.view(num_token, -1) + correction_bias.unsqueeze(0)
+    experts_per_group = num_experts // num_expert_group
+    scores_for_choice = scores.view(num_token, num_experts) + correction_bias.unsqueeze(
+        0
+    )
     group_scores = (
-        scores_for_choice.view(num_token, num_expert_group, -1)
+        scores_for_choice.view(num_token, num_expert_group, experts_per_group)
         .topk(2, dim=-1)[0]
         .sum(dim=-1)
     )  # [n, n_group]
@@ -1596,8 +1599,8 @@ def biased_grouped_topk_impl(
     group_mask.scatter_(1, group_idx, 1)  # [n, n_group]
     score_mask = (
         group_mask.unsqueeze(-1)
-        .expand(num_token, num_expert_group, scores.shape[-1] // num_expert_group)
-        .reshape(num_token, -1)
+        .expand(num_token, num_expert_group, experts_per_group)
+        .reshape(num_token, num_experts)
     )  # [n, e]
     tmp_scores = scores_for_choice.masked_fill(
         ~score_mask.bool(), float("-inf")
@@ -1633,8 +1636,8 @@ def biased_grouped_topk_impl(
             else topk_weights[:, :-1].sum(dim=-1, keepdim=True, dtype=torch.float32)
         )
         topk_weights = topk_weights / (topk_weights_sum + _RENORMALIZE_SUM_EPSILON)
-        if apply_routed_scaling_factor_on_output and routed_scaling_factor is not None:
-            topk_weights *= routed_scaling_factor
+    if apply_routed_scaling_factor_on_output and routed_scaling_factor is not None:
+        topk_weights *= routed_scaling_factor
 
     topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
 
@@ -1817,6 +1820,100 @@ def _biased_grouped_topk_postprocess(
     )
 
 
+def _can_use_lightop_biased_grouped_gate(
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    num_expert_group: Optional[int],
+    topk_group: Optional[int],
+    num_fused_shared_experts: int,
+    routed_scaling_factor: Optional[float],
+) -> tuple[bool, bool]:
+    """Return gate eligibility and whether the specialization supports INT64 IDs."""
+    if not (
+        _use_lightop
+        and renormalize
+        and routed_scaling_factor is not None
+        and math.isfinite(routed_scaling_factor)
+        and gating_output.dim() == 2
+        and correction_bias.dim() == 1
+        and gating_output.is_cuda
+        and correction_bias.is_cuda
+        and gating_output.device == correction_bias.device
+        and gating_output.is_contiguous()
+        and correction_bias.is_contiguous()
+    ):
+        return False, False
+
+    num_experts = gating_output.size(1)
+    if not (
+        correction_bias.numel() == num_experts
+        and num_expert_group is not None
+        and topk_group is not None
+        and 0 < topk_group <= num_expert_group <= num_experts
+        and num_experts % num_expert_group == 0
+        and 0 <= num_fused_shared_experts < topk
+        and topk - num_fused_shared_experts
+        <= (num_experts // num_expert_group) * topk_group
+    ):
+        return False, False
+
+    # Keep these specializations and dtype combinations in sync with moe_fused_gate.cu.
+    supported_group1 = (
+        num_expert_group == 1
+        and topk_group == 1
+        and num_experts in (128, 160, 192, 256, 288, 384, 512)
+        and topk in (7, 8, 14, 22)
+    )
+    supported_254 = (
+        num_experts == 254
+        and num_expert_group == 2
+        and topk in (7, 14)
+        and num_fused_shared_experts == 2
+    )
+    supported_896 = (
+        num_experts == 896
+        and num_expert_group == 1
+        and topk_group == 1
+        and topk == 16
+        and num_fused_shared_experts == 0
+    )
+    supported_grouped = topk <= num_expert_group * 4 and (
+        (num_experts == 128 and num_expert_group == 4)
+        or (num_experts == 256 and num_expert_group == 8)
+        or (
+            num_experts == 384
+            and num_expert_group in (4, 8, 16)
+            and topk >= 2
+            and num_fused_shared_experts == 0
+        )
+    )
+    if not (supported_group1 or supported_254 or supported_896 or supported_grouped):
+        return False, False
+
+    input_dtype = gating_output.dtype
+    bias_dtype = correction_bias.dtype
+    supported_types = (
+        (
+            input_dtype == torch.bfloat16
+            and bias_dtype in (torch.bfloat16, torch.float32)
+        )
+        or (input_dtype == torch.float16 and bias_dtype == torch.float16)
+        or (
+            input_dtype == torch.float32
+            and (
+                bias_dtype == torch.float32
+                or (
+                    not supported_grouped
+                    and bias_dtype in (torch.bfloat16, torch.float16)
+                )
+            )
+        )
+    )
+    return supported_types, supported_group1 and supported_types
+
+
 def biased_grouped_topk_gpu(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -1997,14 +2094,18 @@ def biased_grouped_topk_gpu(
             apply_routed_scaling_factor_on_output,
         )
     elif (
-        _use_lightop
-        and renormalize
-        and routed_scaling_factor is not None
-        and gating_output.is_cuda
-        and gating_output.is_contiguous()
-        and correction_bias.is_cuda
-        and correction_bias.is_contiguous()
-    ):
+        lightop_support := _can_use_lightop_biased_grouped_gate(
+            gating_output,
+            correction_bias,
+            topk,
+            renormalize,
+            num_expert_group,
+            topk_group,
+            num_fused_shared_experts,
+            routed_scaling_factor,
+        )
+    )[0]:
+        _, supported_group1 = lightop_support
         # Match LightOp's supported_group1 and the DeepEP ID dtype. Preserve
         # int32 for EPLB and the DeepEP capture buffer. Keep padded calls on
         # the native postprocess even when LightOp postprocessing is enabled.
@@ -2012,10 +2113,7 @@ def biased_grouped_topk_gpu(
             _is_hcu
             and _lightop_gate_supports_int64
             and num_fused_shared_experts == 0
-            and num_expert_group == 1
-            and topk_group == 1
-            and num_experts in (128, 160, 192, 256, 288, 384, 512)
-            and topk in (7, 8, 14, 22)
+            and supported_group1
             and expert_location_dispatch_info is None
             and (num_token_non_padded is None or not _use_lightop_topk_ids_postprocess)
             and get_moe_a2a_backend().is_deepep()
@@ -2030,7 +2128,7 @@ def biased_grouped_topk_gpu(
             topk,
             num_fused_shared_experts,
             routed_scaling_factor,
-            apply_routed_scaling_factor_on_output,
+            bool(apply_routed_scaling_factor_on_output),
             output_indices_int64=output_indices_int64,
         )
         # LightOp already returns HCU expert IDs in its runtime layout. Applying
