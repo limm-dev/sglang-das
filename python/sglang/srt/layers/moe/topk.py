@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 from dataclasses import dataclass
@@ -221,8 +222,16 @@ if _is_musa:
         raise ImportError("mate is required for the biased grouped topk.")
 
     from sglang.srt.hardware_backend.musa.kernels.topk import topk_sigmoid, topk_softmax
+_lightop_gate_supports_int64 = False
 if _use_lightop:
     from lightop import moe as op
+
+    try:
+        _lightop_gate_supports_int64 = (
+            "output_indices_int64" in inspect.signature(op.moe_fused_gate).parameters
+        )
+    except (AttributeError, TypeError, ValueError):
+        pass
 
 _use_lightop_sqrtsoftplus_gate = (
     _use_lightop and _is_hcu and hasattr(op, "moe_fused_gate_sqrtsoftplus")
@@ -238,7 +247,9 @@ def moe_fused_gate_hcu(
     num_fused_shared_experts: int,
     routed_scaling_factor: float,
     apply_routed_scaling_factor_on_output: bool = True,
+    output_indices_int64: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    index_options = {"output_indices_int64": True} if output_indices_int64 else {}
     topk_weights, topk_ids = op.moe_fused_gate(
         gating_output,
         correction_bias,
@@ -248,6 +259,7 @@ def moe_fused_gate_hcu(
         num_fused_shared_experts,
         routed_scaling_factor,
         apply_routed_scaling_factor_on_output,
+        **index_options,
     )
     return topk_weights, topk_ids
 
@@ -261,15 +273,16 @@ def moe_fused_gate_fake(
     num_fused_shared_experts: int,
     routed_scaling_factor: float,
     apply_routed_scaling_factor_on_output: bool = True,
+    output_indices_int64: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.empty(
-        (gating_output.size(0), topk),
-        dtype=gating_output.dtype,
-        device=gating_output.device,
-    ), torch.empty(
-        (gating_output.size(0), topk),
-        dtype=gating_output.dtype,
-        device=gating_output.device,
+    shape = (gating_output.size(0), topk)
+    return (
+        torch.empty(shape, dtype=torch.float32, device=gating_output.device),
+        torch.empty(
+            shape,
+            dtype=torch.int64 if output_indices_int64 else torch.int32,
+            device=gating_output.device,
+        ),
     )
 
 
@@ -1984,6 +1997,23 @@ def biased_grouped_topk_gpu(
             apply_routed_scaling_factor_on_output,
         )
     elif _use_lightop:
+        # Match LightOp's supported_group1 and the DeepEP ID dtype. Preserve
+        # int32 for EPLB and the DeepEP capture buffer. Keep padded calls on
+        # the native postprocess even when LightOp postprocessing is enabled.
+        output_indices_int64 = (
+            _is_hcu
+            and _lightop_gate_supports_int64
+            and num_fused_shared_experts == 0
+            and num_expert_group == 1
+            and topk_group == 1
+            and num_experts in (128, 160, 192, 256, 288, 384, 512)
+            and topk in (7, 8, 14, 22)
+            and expert_location_dispatch_info is None
+            and (num_token_non_padded is None or not _use_lightop_topk_ids_postprocess)
+            and get_moe_a2a_backend().is_deepep()
+            and (get_moe_runner_backend().is_deep_gemm() or _use_deepgemm_moe)
+            and get_global_experts_capturer() is None
+        )
         topk_weights, topk_ids = torch.ops.sglang.moe_fused_gate_hcu(
             gating_output,
             correction_bias,
@@ -1993,6 +2023,7 @@ def biased_grouped_topk_gpu(
             num_fused_shared_experts,
             routed_scaling_factor,
             apply_routed_scaling_factor_on_output,
+            output_indices_int64=output_indices_int64,
         )
         # LightOp already returns HCU expert IDs in its runtime layout. Applying
         # the generic EPLB remap here a second time breaks MiMo routing.
