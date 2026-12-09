@@ -1205,6 +1205,26 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         queue = self.retracted_queue
         if groups:
             queue = consensus_align_queue_items(queue, lambda req: req.rid, groups)
+            if rids_to_check is None:
+                consensus_rids = {req.rid for req in queue}
+                for entry in self.retracted_queue:
+                    if entry.rid in consensus_rids:
+                        continue
+                    retraction_discard(
+                        entry,
+                        self.tree_cache,
+                        get_disagg().disaggregation_decode_retraction_backup,
+                    )
+                    if not entry.finished():
+                        prepare_abort(
+                            entry,
+                            "Decode retraction backup unavailable on another rank",
+                            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                        )
+                        self.scheduler.output_streamer.stream_output(
+                            [entry], entry.return_logprob
+                        )
+                self.retracted_queue = queue
         for req in queue:
             if rids_to_check is not None and req.rid not in rids_to_check:
                 continue
@@ -1585,6 +1605,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if pd_hidden_streaming
                 else pd_hidden_len
             )
+            if not pd_hidden_streaming and pd_hidden_window_rows > dspark_pool.size:
+                message = (
+                    "PD hidden rows exceed decode hidden pool capacity: "
+                    f"rid={decode_req.req.rid}, required_rows={pd_hidden_window_rows}, "
+                    f"pool_size={dspark_pool.size}. "
+                    "Increase SGLANG_PD_HIDDEN_RECV_POOL_TOKENS."
+                )
+                return KVPoll.Failed, message, None
             if pd_hidden_window_rows <= 0:
                 message = (
                     "PD decode hidden receive pool has no streaming rows: "
@@ -1678,9 +1706,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
             self.queue.sort(key=lambda r: r.req.priority * priority_sign)
         queue = self._update_handshake_waiters(rids_to_check, pp_good_rids, pp_bad_rids)
-        groups = (
-            (self.gloo_group,) if not is_pp_mode and self.gloo_group.size() > 1 else ()
-        )
+        groups = (self.gloo_group,) if self.gloo_group.size() > 1 else ()
         if is_pp_mode:
             rids_to_check = set(pp_good_rids) | set(pp_bad_rids)
         if rids_to_check is not None:
@@ -2812,8 +2838,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             prealloc_queue.note_destinations_queued(len(decode_reqs))
 
     def is_commit_ready(self, decode_req: DecodeRequest) -> bool:
-        """Validate metadata before this PP rank votes for transfer success."""
-        if decode_req.kv_receiver is None:
+        """Validate metadata and finish full hidden injection before voting."""
+        rid = decode_req.req.rid
+        if decode_req.kv_receiver is None or rid in self.locally_aborted_rids:
             return False
         if _is_fake_transfer(decode_req.req):
             return True
@@ -2831,29 +2858,46 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             else 0
         )
         if actual_room == expected_room:
+            hidden_state = decode_req.pd_hidden_state
+            if (
+                hidden_state.enabled
+                and not hidden_state.streaming
+                and not hidden_state.kv_request_done()
+            ):
+                try:
+                    self._inject_full_pd_hidden(decode_req)
+                except Exception as e:
+                    self.kv_manager.record_failure(
+                        expected_room,
+                        f"PD full hidden injection failed: rid={rid}, error={e}",
+                    )
+                    self.kv_manager.update_status(expected_room, KVPoll.Failed)
+                    self.locally_aborted_rids.add(rid)
+                    return False
+                # Full transfers report hidden_done even before injection.
+                # Use the same completion flag as pop_transferred().
+                hidden_state.mark_kv_done()
             return True
 
-        rid = decode_req.req.rid
-        if rid not in self.locally_aborted_rids:
-            self.locally_aborted_rids.add(rid)
-            logger.error(
-                "V2 metadata room mismatch before PP consensus: rid=%s "
-                "expected_room=%s actual_room=%s metadata_buffer_index=%s "
-                "tp_rank=%s",
+        self.locally_aborted_rids.add(rid)
+        logger.error(
+            "V2 metadata room mismatch before PP consensus: rid=%s "
+            "expected_room=%s actual_room=%s metadata_buffer_index=%s "
+            "tp_rank=%s",
+            rid,
+            expected_room,
+            actual_room,
+            idx,
+            self.tp_rank,
+        )
+        try:
+            decode_req.kv_receiver.abort()
+        except Exception as e:
+            logger.warning(
+                "kv_receiver.abort failed for V2 metadata mismatch rid=%s: %s",
                 rid,
-                expected_room,
-                actual_room,
-                idx,
-                self.tp_rank,
+                e,
             )
-            try:
-                decode_req.kv_receiver.abort()
-            except Exception as e:
-                logger.warning(
-                    "kv_receiver.abort failed for V2 metadata mismatch " "rid=%s: %s",
-                    rid,
-                    e,
-                )
         return False
 
     def filter_commit_ready_rids(self, rids: List[str]) -> List[str]:
@@ -2863,7 +2907,33 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             for decode_req in self.queue
             if decode_req.req.rid in rid_set and self.is_commit_ready(decode_req)
         }
-        return [rid for rid in rids if rid in ready]
+        # Only the stage leader sends the PP vote. Include failures discovered
+        # by any rank after the common receiver poll.
+        votes = all_reduce_cpu_flags(
+            [
+                (
+                    KVPoll.Success
+                    if rid in ready
+                    else (
+                        KVPoll.Failed
+                        if rid in self.locally_aborted_rids
+                        else KVPoll.Transferring
+                    )
+                )
+                for rid in rids
+            ],
+            (self.gloo_group, self.scheduler.attn_cp_cpu_group),
+            dist.ReduceOp.MIN,
+        )
+        failed = {rid for rid, vote in zip(rids, votes) if vote == KVPoll.Failed}
+        if failed:
+            self.locally_aborted_rids.update(failed)
+            for decode_req in self.queue:
+                if decode_req.req.rid in failed and decode_req.kv_receiver is not None:
+                    # The receiver already voted Success. Its cached terminal
+                    # state must reflect the failed commit check as well.
+                    decode_req.kv_receiver.conclude_state = KVPoll.Failed
+        return [rid for rid, vote in zip(rids, votes) if vote == KVPoll.Success]
 
     def _free_metadata_buffer(self, decode_req: DecodeRequest) -> None:
         if (
@@ -3265,7 +3335,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
         indices = decode_req.pd_hidden_dst_indices
         if indices is None and decode_req.pd_hidden_dst_indices_by_pp:
-            indices = next(iter(decode_req.pd_hidden_dst_indices_by_pp.values()))
+            indices = next(
+                (
+                    rows
+                    for rows in decode_req.pd_hidden_dst_indices_by_pp.values()
+                    if rows
+                ),
+                None,
+            )
         if not indices:
             return
         pool = getattr(self.metadata_buffers, "pd_hidden_pool", None)
