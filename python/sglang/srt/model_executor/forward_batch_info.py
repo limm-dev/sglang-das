@@ -509,6 +509,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     eagle_hidden_is_cp_sharded: bool = False
     # For hidden states before normal
     return_hidden_states_before_norm: bool = False
+    skip_extend_logits_and_sample: bool = False
+    extend_next_prompt_tokens: Optional[tuple[Optional[int], ...]] = None
 
     # Gate for reusing the first MTP draft step's indexer topk across steps;
     # the carried topk lives on spec_info (see EagleDraftInput.dsa_topk_indices).
@@ -868,6 +870,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
+            skip_extend_logits_and_sample=(
+                not model_runner.is_draft_worker
+                and batch.forward_mode == ForwardMode.EXTEND
+                and batch.skip_extend_logits_and_sample
+                and batch.sampling_info.is_all_greedy
+                and not batch.sampling_info.has_custom_logit_processor
+                and capture_hidden_mode.is_full()
+                and get_parallel().attn_dp_size == 1
+            ),
+            extend_next_prompt_tokens=batch.draft_prefill_next_prompt_tokens,
             pd_hidden_capture_layer_ids=pd_hidden_capture_layer_ids,
             tbo_split_seq_index=batch.tbo_split_seq_index,
             # Host-side metadata
