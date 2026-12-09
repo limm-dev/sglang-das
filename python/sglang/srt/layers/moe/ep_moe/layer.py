@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
 import torch
@@ -73,7 +74,7 @@ from sglang.srt.layers.moe.topk import (
     TopKOutput,
     TopKOutputChecker,
 )
-from sglang.srt.layers.moe.utils import _get_deepgemm_shuffle_unique
+from sglang.srt.layers.moe.utils import _get_deepgemm_shuffle_unique, is_tbo_enabled
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsFusedMoEMethod,
@@ -102,6 +103,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.utils import (
     ceil_div,
     direct_register_custom_op,
@@ -170,6 +172,36 @@ elif _is_npu:
     import torch_npu
 
 logger = logging.getLogger(__name__)
+
+
+_W4A8_MASKED_WORKSPACE_CACHE: Dict[tuple[int, int, torch.dtype], torch.Tensor] = {}
+
+
+def _get_w4a8_masked_workspace(
+    shape, device, *, dtype=torch.bfloat16, allow_cache=True
+):
+    numel = math.prod(shape)
+    if (
+        not allow_cache
+        or numel <= 0
+        or device.type != "cuda"
+        or getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)()
+        or torch.cuda.is_current_stream_capturing()
+        or get_is_capture_mode()
+        or is_tbo_enabled()
+    ):
+        return torch.empty(shape, device=device, dtype=dtype)
+
+    # Eager combine consumes the down projection before this stream can reuse it.
+    stream = torch.cuda.current_stream(device)
+    key = (stream.device.index, stream.cuda_stream, dtype)
+    slab = _W4A8_MASKED_WORKSPACE_CACHE.get(key)
+    if slab is None or slab.numel() < numel:
+        _W4A8_MASKED_WORKSPACE_CACHE.pop(key, None)
+        del slab
+        slab = torch.empty(numel, device=device, dtype=dtype)
+        _W4A8_MASKED_WORKSPACE_CACHE[key] = slab
+    return slab[:numel].view(shape)
 
 
 def _can_use_lightop_ep_scatter(
@@ -1887,9 +1919,13 @@ class DeepEPMoE(FusedMoE):
         w2_weight = self.w2_weight
         w2_scales = self.w2_weight_scale
 
+        allow_cache = (
+            getattr(self.dispatcher, "overlap_args", None) is None
+            and getattr(self, "down_gemm_overlap_args", None) is None
+        )
         n1 = w13_scales.size(1)
-        gateup_output = torch.empty(
-            (num_groups, m, n1), device=hidden_states.device, dtype=torch.bfloat16
+        gateup_output = _get_w4a8_masked_workspace(
+            (num_groups, m, n1), hidden_states.device, allow_cache=allow_cache
         )
 
         # The HIPC kernel requires a separately shuffled int8 weight layout.
@@ -1941,8 +1977,8 @@ class DeepEPMoE(FusedMoE):
 
         # ---- second GEMM ----
         n2 = w2_scales.size(1)
-        down_output = torch.empty(
-            (num_groups, m, n2), device=q_a2_all.device, dtype=torch.bfloat16
+        down_output = _get_w4a8_masked_workspace(
+            (num_groups, m, n2), q_a2_all.device, allow_cache=allow_cache
         )
 
         grouped_w4a8_op(

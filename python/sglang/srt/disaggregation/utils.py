@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 import threading
@@ -206,11 +207,62 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 polls[i] = int(KVPoll.Transferring)
 
 
-def _all_reduce_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
-    """MIN-reduce poll states so no rank commits ahead of its peers."""
-    tensor_to_reduce = torch.tensor(polls, dtype=torch.uint8, device="cpu")
-    dist.all_reduce(tensor_to_reduce, op=dist.ReduceOp.MIN, group=group)
-    return tensor_to_reduce.tolist()
+def consensus_align_queue_items(items, get_key, cpu_groups):
+    """Use a fixed-size vote before polling an ordered queue across ranks."""
+    items = list(items)
+    active_groups = [g for g in cpu_groups if g is not None and g.size() > 1]
+    if not active_groups:
+        return items
+
+    keys = [get_key(item) for item in items]
+    digest = hashlib.blake2b(digest_size=8)
+    for key in keys:
+        encoded = key.encode("utf-8")
+        digest.update(len(encoded).to_bytes(4, "little"))
+        digest.update(encoded)
+    signature = int.from_bytes(digest.digest(), "little") & ((1 << 62) - 1)
+    header = torch.tensor(
+        [len(keys), -len(keys), signature, -signature],
+        dtype=torch.int64,
+        device="cpu",
+    )
+    for group in active_groups:
+        dist.all_reduce(header, op=dist.ReduceOp.MAX, group=group)
+    max_len, neg_min_len, max_sig, neg_min_sig = header.tolist()
+    if max_len == 0:
+        return []
+    if max_len == -neg_min_len and max_sig == -neg_min_sig:
+        return items
+
+    logger.warning(
+        "PD queue differs across ranks (local=%d, min=%d, max=%d, signatures differ=%s); "
+        "polling only the common ordered requests",
+        len(keys),
+        -neg_min_len,
+        max_len,
+        max_sig != -neg_min_sig,
+    )
+    common_keys = keys
+    for group in active_groups:
+        gathered = [None] * group.size()
+        dist.all_gather_object(gathered, common_keys, group=group)
+        common = set(gathered[0]).intersection(*gathered[1:])
+        common_keys = [key for key in gathered[0] if key in common]
+
+    items_by_key = dict(zip(keys, items))
+    return [items_by_key[key] for key in common_keys]
+
+
+def all_reduce_cpu_flags(flags, cpu_groups, op):
+    """Reduce uint8 votes for queues whose request order already agrees."""
+    active_groups = [g for g in cpu_groups if g is not None and g.size() > 1]
+    if not flags or not active_groups:
+        return flags
+
+    tensor = torch.tensor(flags, dtype=torch.uint8, device="cpu")
+    for group in active_groups:
+        dist.all_reduce(tensor, op=op, group=group)
+    return tensor.tolist()
 
 
 def poll_and_all_reduce(
@@ -219,13 +271,16 @@ def poll_and_all_reduce(
     decode_reqs=None,
     metadata_buffers: Optional[MetadataBuffers] = None,
 ):
+    if not pollers:
+        return []
+
     # at a certain prob, the poll is failed to simulate failure
     polls = _poll_with_failure_injection(pollers)
 
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if decode_reqs is not None and metadata_buffers is not None:
         _apply_metadata_gate(polls, decode_reqs, metadata_buffers)
-    return _all_reduce_polls(polls, gloo_group)
+    return all_reduce_cpu_flags(polls, (gloo_group,), dist.ReduceOp.MIN)
 
 
 def poll_and_all_reduce_attn_cp_tp_group(
@@ -239,7 +294,7 @@ def poll_and_all_reduce_attn_cp_tp_group(
 
     # Then sync across attn-cp ranks, so all TPxCP participants in one DP shard
     # converge to the same global status.
-    return _all_reduce_polls(polls, attn_cp_cpu_group)
+    return all_reduce_cpu_flags(polls, (attn_cp_cpu_group,), dist.ReduceOp.MIN)
 
 
 def poll_and_all_reduce_with_staging(
@@ -249,6 +304,9 @@ def poll_and_all_reduce_with_staging(
     metadata_buffers: Optional[MetadataBuffers] = None,
 ):
     """Staging-aware polling: advance scatter, demote incomplete transfers, all_reduce."""
+    if not decode_reqs:
+        return []
+
     for decode_req in decode_reqs:
         if decode_req.kv_receiver.require_staging and not staging_handler.is_done(
             decode_req
@@ -274,7 +332,7 @@ def poll_and_all_reduce_with_staging(
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if metadata_buffers is not None:
         _apply_metadata_gate(raw_polls, decode_reqs, metadata_buffers)
-    return _all_reduce_polls(raw_polls, gloo_group)
+    return all_reduce_cpu_flags(raw_polls, (gloo_group,), dist.ReduceOp.MIN)
 
 
 #########################

@@ -34,7 +34,10 @@ from sglang.srt.disaggregation.hidden_state import (
 from sglang.srt.disaggregation.hidden_state import (
     get_pd_hidden_req_state as pd_hidden_state,
 )
-from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
+from sglang.srt.disaggregation.utils import (
+    consensus_align_queue_items,
+    poll_and_all_reduce_attn_cp_tp_group,
+)
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
@@ -1565,6 +1568,11 @@ class SchedulerPPMixin:
         """
         Used by PP, get the required rids with the given poll statuses.
         """
+        req_queue = consensus_align_queue_items(
+            req_queue,
+            lambda req: req.rid if is_send else req.req.rid,
+            (self.attn_tp_cpu_group, self.attn_cp_cpu_group),
+        )
         polls = poll_and_all_reduce_attn_cp_tp_group(
             [req.disagg_kv_sender if is_send else req.kv_receiver for req in req_queue],
             self.attn_cp_cpu_group,
