@@ -756,7 +756,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         pd_hidden_capture_layer_ids = get_pd_hidden_capture_layer_ids(batch.reqs)
         if (
-            model_runner.server_args.disaggregation_mode == "prefill"
+            not batch.pd_hidden_capture_disabled
+            and model_runner.server_args.disaggregation_mode == "prefill"
             and get_parallel().attn_cp_size > 1
             and (
                 model_runner.server_args.dp_size != 1

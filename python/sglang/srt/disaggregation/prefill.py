@@ -566,10 +566,14 @@ class PrefillBootstrapQueue:
         req.metadata_buffer_index = index
         return True
 
+    @property
+    def supports_pd_hidden_transfer(self) -> bool:
+        return StateType.PD_HIDDEN in self.kv_manager.kv_args.state_types
+
     def _requires_pd_hidden_transfer(self, req: Req) -> bool:
         if self.kv_manager.req_to_pd_hidden_meta.get(req.bootstrap_room):
             return True
-        return StateType.PD_HIDDEN in self.kv_manager.kv_args.state_types
+        return self.supports_pd_hidden_transfer
 
     def _bootstrap_cpu_groups(self):
         return (self.scheduler.attn_tp_cpu_group, self.scheduler.attn_cp_cpu_group)
@@ -1821,8 +1825,12 @@ class SchedulerDisaggregationPrefillMixin:
                     self.batch_result_processor.add_sampling_mask_return_values(
                         i, req, logits_output
                     )
-                if not pending:
-                    self.send_kv_chunk(req, last_chunk=True)
+                if pending:
+                    req.kv_write_done_event = result.kv_write_done_event
+                else:
+                    self.send_kv_chunk(
+                        req, last_chunk=True, source_event=result.kv_write_done_event
+                    )
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
                 if req.grammar is not None:
@@ -1887,10 +1895,12 @@ class SchedulerDisaggregationPrefillMixin:
                     # its own forward may still be running on forward_stream,
                     # and the transfer worker reads device memory outside the
                     # CUDA stream. Gate that read on this chunk's writes.
-                    ev = torch.cuda.Event()
-                    ev.record(self.forward_stream)
-                    req.disagg_kv_sender.set_source_event(ev)
-                    self.send_kv_chunk(req, last_chunk=False, end_idx=req.tmp_end_idx)
+                    self.send_kv_chunk(
+                        req,
+                        last_chunk=False,
+                        end_idx=req.tmp_end_idx,
+                        source_event=result.kv_write_done_event,
+                    )
                 req.time_stats.set_last_chunked_prefill_finish_time()
 
         if auxiliary_output is not None:
@@ -1996,7 +2006,9 @@ class SchedulerDisaggregationPrefillMixin:
                     # The reservation vote can bring lagging ranks up to date
                     # without initializing an already initialized sender again.
                     if self.handle_pending_bootstrap(req, poll, cleanup_failure=False):
-                        self.send_kv_chunk(req, last_chunk=True)
+                        self.send_kv_chunk(
+                            req, last_chunk=True, source_event=req.kv_write_done_event
+                        )
                         continue
                     if not is_aborted(req):
                         continue
@@ -2091,6 +2103,7 @@ class SchedulerDisaggregationPrefillMixin:
         self: Scheduler, req: Req
     ) -> Optional[Exception]:
         """Conclude an inflight request whose KV transfer failed."""
+        self.clear_pending_chunk_send(req)
         error_message = (
             f"Prefill transfer failed for request rank={self.ps.tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
@@ -2163,6 +2176,7 @@ class SchedulerDisaggregationPrefillMixin:
         for the process lifetime.
         """
         self.disagg_prefill_pending_chunk_rids.discard(req.rid)
+        req.kv_write_done_event = None
 
     def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
         self.clear_pending_chunk_send(req)
@@ -2374,10 +2388,6 @@ class SchedulerDisaggregationPrefillMixin:
         # be writing these prefix pages on forward_stream. Record a completion
         # event now so the transfer worker can wait on those writes before the
         # RDMA read, instead of racing them.
-        if self.enable_overlap:
-            ev = torch.cuda.Event()
-            ev.record(self.forward_stream)
-            req.disagg_kv_sender.set_source_event(ev)
         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
 
     def send_kv_chunk(
@@ -2385,6 +2395,7 @@ class SchedulerDisaggregationPrefillMixin:
         req: Req,
         last_chunk: bool = False,
         end_idx: Optional[int] = None,
+        source_event=None,
     ) -> bool:
         """
         Send a prefilled chunk to the decode server
@@ -2402,8 +2413,6 @@ class SchedulerDisaggregationPrefillMixin:
             protected_end = self._dsa_protected_page_end(req, end_idx)
             if protected_end is not None:
                 if protected_end <= start_idx:
-                    # No work will consume this chunk's pre-recorded source event.
-                    req.disagg_kv_sender.set_source_event(None)
                     return True
                 end_idx = protected_end
             else:
@@ -2582,6 +2591,14 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             segments = [(start_idx, end_idx)]
 
+        if source_event is None:
+            # Legacy/PP and early-prefix sends do not have a batch result.
+            stream = getattr(self, "forward_stream", None)
+            if stream is None:
+                stream = torch.cuda.current_stream()
+            source_event = self.device_module.Event()
+            source_event.record(stream)
+
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
             kv_indices = self.req_to_token_pool.req_to_token[
@@ -2604,10 +2621,18 @@ class SchedulerDisaggregationPrefillMixin:
             )
             if not should_send_kv_chunk and not send_hidden_chunk:
                 continue
+            segment_event = source_event
+            if (is_final_segment and has_current_pd_hidden) or (
+                segment_is_last
+                and self.disagg_metadata_buffers.bootstrap_room.device.type != "cpu"
+            ):
+                # Raw Hidden and device Aux are written after the forward, on
+                # the processing stream. The final segment reads both pools.
+                stream = torch.cuda.current_stream()
+                stream.wait_event(source_event)
+                segment_event = self.device_module.Event()
+                segment_event.record(stream)
             if send_hidden_chunk:
-                source_event = self.device_module.Event()
-                source_event.record()
-                req.disagg_kv_sender.set_source_event(source_event)
                 req.disagg_kv_sender.set_pd_hidden_chunk_meta(
                     int(current_pd_hidden_start),
                     int(current_pd_hidden_row_len),
@@ -2618,17 +2643,8 @@ class SchedulerDisaggregationPrefillMixin:
                         else pd_hidden_state(req).src_indices
                     ),
                 )
-            elif getattr(req.disagg_kv_sender, "_source_event", None) is None:
-                # PP + chunked prefill (overlap off) sends intermediate chunks
-                # from process_prefill_chunk while the writer is still on
-                # forward_stream. Record the barrier here so source_event is
-                # never None on that path.
-                stream = getattr(self, "forward_stream", None)
-                if stream is None:
-                    stream = torch.cuda.current_stream()
-                source_event = self.device_module.Event()
-                source_event.record(stream)
-                req.disagg_kv_sender.set_source_event(source_event)
+            # Mooncake consumes this event on every call, including staging.
+            req.disagg_kv_sender.set_source_event(segment_event)
             req.disagg_kv_sender.send(
                 page_indices,
                 state_indices if segment_is_last or send_hidden_chunk else None,
@@ -2645,7 +2661,7 @@ class SchedulerDisaggregationPrefillMixin:
         # A last chunk needs no entry: every `last_chunk=True` call site has
         # already put the request on `disagg_prefill_inflight_queue`.
         if last_chunk:
-            self.disagg_prefill_pending_chunk_rids.discard(req.rid)
+            self.clear_pending_chunk_send(req)
         else:
             self.disagg_prefill_pending_chunk_rids.add(req.rid)
         return True
