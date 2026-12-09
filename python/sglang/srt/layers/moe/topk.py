@@ -101,6 +101,7 @@ from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.moe.ep_balance import make_ep_balanced_expert_ids
 from sglang.srt.layers.moe.utils import (
     has_per_rank_fused_shared_slots,
+    will_use_aiter_moe,
 )
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import (
@@ -223,12 +224,15 @@ if _is_musa:
 
     from sglang.srt.hardware_backend.musa.kernels.topk import topk_sigmoid, topk_softmax
 _lightop_gate_supports_int64 = False
+_lightop_gate_supports_non_padded = False
 if _use_lightop:
     from lightop import moe as op
 
     try:
-        _lightop_gate_supports_int64 = (
-            "output_indices_int64" in inspect.signature(op.moe_fused_gate).parameters
+        _lightop_gate_params = inspect.signature(op.moe_fused_gate).parameters
+        _lightop_gate_supports_int64 = "output_indices_int64" in _lightop_gate_params
+        _lightop_gate_supports_non_padded = (
+            "num_token_non_padded" in _lightop_gate_params
         )
     except (AttributeError, TypeError, ValueError):
         pass
@@ -248,8 +252,13 @@ def moe_fused_gate_hcu(
     routed_scaling_factor: float,
     apply_routed_scaling_factor_on_output: bool = True,
     output_indices_int64: bool = False,
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    index_options = {"output_indices_int64": True} if output_indices_int64 else {}
+    extra_options = {}
+    if output_indices_int64:
+        extra_options["output_indices_int64"] = True
+    if num_token_non_padded is not None:
+        extra_options["num_token_non_padded"] = num_token_non_padded
     topk_weights, topk_ids = op.moe_fused_gate(
         gating_output,
         correction_bias,
@@ -259,7 +268,7 @@ def moe_fused_gate_hcu(
         num_fused_shared_experts,
         routed_scaling_factor,
         apply_routed_scaling_factor_on_output,
-        **index_options,
+        **extra_options,
     )
     return topk_weights, topk_ids
 
@@ -274,7 +283,9 @@ def moe_fused_gate_fake(
     routed_scaling_factor: float,
     apply_routed_scaling_factor_on_output: bool = True,
     output_indices_int64: bool = False,
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    del num_token_non_padded
     shape = (gating_output.size(0), topk)
     return (
         torch.empty(shape, dtype=torch.float32, device=gating_output.device),
@@ -1914,6 +1925,56 @@ def _can_use_lightop_biased_grouped_gate(
     return supported_types, supported_group1 and supported_types
 
 
+def _should_skip_deepep_padded_tokens() -> bool:
+    # DeepEP omits padded tokens marked -1, covering DeepGEMM as well as
+    # W4A8 Marlin or other non-AITER MoE runners on HCU.
+    return (
+        _is_hcu
+        and get_moe_a2a_backend().is_deepep()
+        and (
+            get_moe_runner_backend().is_deep_gemm()
+            or _use_deepgemm_moe
+            or (not _use_aiter and not will_use_aiter_moe())
+        )
+    )
+
+
+def _is_valid_lightop_non_padded_tensor(
+    num_token_non_padded: Optional[torch.Tensor],
+    device: torch.device,
+) -> bool:
+    return (
+        num_token_non_padded is not None
+        and num_token_non_padded.is_cuda
+        and num_token_non_padded.device == device
+        and num_token_non_padded.is_contiguous()
+        and num_token_non_padded.dtype in (torch.int32, torch.int64)
+        and num_token_non_padded.numel() == 1
+    )
+
+
+def _can_fold_lightop_deepep_padding(
+    *,
+    num_fused_shared_experts: int,
+    expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo],
+    num_token_non_padded: Optional[torch.Tensor],
+    device: torch.device,
+) -> bool:
+    return (
+        _is_hcu
+        and _lightop_gate_supports_int64
+        and _lightop_gate_supports_non_padded
+        and num_fused_shared_experts == 0
+        and (expert_location_dispatch_info is None or not _eplb_remap_enabled())
+        and _should_skip_deepep_padded_tokens()
+        and get_global_experts_capturer() is None
+        and (
+            num_token_non_padded is None
+            or _is_valid_lightop_non_padded_tensor(num_token_non_padded, device)
+        )
+    )
+
+
 def biased_grouped_topk_gpu(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -2106,19 +2167,29 @@ def biased_grouped_topk_gpu(
         )
     )[0]:
         _, supported_group1 = lightop_support
-        # Match LightOp's supported_group1 and the DeepEP ID dtype. Preserve
-        # int32 for EPLB and the DeepEP capture buffer. Keep padded calls on
-        # the native postprocess even when LightOp postprocessing is enabled.
-        output_indices_int64 = (
+        fold_deepep_padding = supported_group1 and _can_fold_lightop_deepep_padding(
+            num_fused_shared_experts=num_fused_shared_experts,
+            expert_location_dispatch_info=expert_location_dispatch_info,
+            num_token_non_padded=num_token_non_padded,
+            device=gating_output.device,
+        )
+        # Match LightOp's supported_group1 and the DeepEP ID dtype. Fold -1/0.0f
+        # padding inside the gate kernel when supported so W4A8/DeepGEMM DeepEP
+        # decode avoids separate _fill_padded_rows_kernel and int64 casts.
+        output_indices_int64 = fold_deepep_padding or (
             _is_hcu
             and _lightop_gate_supports_int64
             and num_fused_shared_experts == 0
             and supported_group1
             and expert_location_dispatch_info is None
             and (num_token_non_padded is None or not _use_lightop_topk_ids_postprocess)
-            and get_moe_a2a_backend().is_deepep()
-            and (get_moe_runner_backend().is_deep_gemm() or _use_deepgemm_moe)
+            and _should_skip_deepep_padded_tokens()
             and get_global_experts_capturer() is None
+        )
+        gate_non_padded = (
+            num_token_non_padded
+            if fold_deepep_padding and num_token_non_padded is not None
+            else None
         )
         topk_weights, topk_ids = torch.ops.sglang.moe_fused_gate_hcu(
             gating_output,
@@ -2130,6 +2201,7 @@ def biased_grouped_topk_gpu(
             routed_scaling_factor,
             bool(apply_routed_scaling_factor_on_output),
             output_indices_int64=output_indices_int64,
+            num_token_non_padded=gate_non_padded,
         )
         # LightOp already returns HCU expert IDs in its runtime layout. Applying
         # the generic EPLB remap here a second time breaks MiMo routing.
@@ -2464,6 +2536,7 @@ def _post_process_topk_ids(
     layer_id: int,
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
+    gate_folded_deepep_padding: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     num_fused_shared_experts = topk_config.num_fused_shared_experts
     use_per_rank_shared_slots = has_per_rank_fused_shared_slots(
@@ -2475,13 +2548,7 @@ def _post_process_topk_ids(
     capture_routed_experts_if_allowed(topk_config, layer_id, topk_ids)
     recorder_topk_ids = None
     _fold_pad_into_append = False
-    # HCU W8A8 deployments can select DeepGEMM through the legacy env while
-    # the global runner backend remains AUTO, so recognize both selectors.
-    skip_deepep_padded_tokens = (
-        _is_hcu
-        and get_moe_a2a_backend().is_deepep()
-        and (get_moe_runner_backend().is_deep_gemm() or _use_deepgemm_moe)
-    )
+    skip_deepep_padded_tokens = _should_skip_deepep_padded_tokens()
     hip_deepep_postprocessed = False
     if _is_cuda:
         # LP path: solve LP outside torch.compile (the solver contains an
@@ -2564,7 +2631,9 @@ def _post_process_topk_ids(
             if has_shared_cols:
                 recorder_topk_ids = routed_ids
             remap_info = None  # IDs are physical; do not remap a second time.
-        if skip_deepep_padded_tokens and not use_per_rank_shared_slots:
+        if gate_folded_deepep_padding and skip_deepep_padded_tokens:
+            hip_deepep_postprocessed = True
+        elif skip_deepep_padded_tokens and not use_per_rank_shared_slots:
             # DeepEP disables shared-expert fusion by default. On that main HCU
             # path no later operation can introduce another route, so remap and
             # the final -1 padding mask can be compiled into one kernel. Emit
@@ -2987,6 +3056,24 @@ def select_experts(
         if k > 0:
             topk_weights = torch.full_like(topk_weights, 1.0 / k)
 
+    gate_folded_deepep_padding = (
+        use_grouped_topk
+        and correction_bias is not None
+        and biased_grouped_topk is biased_grouped_topk_gpu
+        and not (
+            _simulated_expert_balance
+            or simulate_uniform_experts
+            or simulate_round_robin_experts
+        )
+        and topk_ids.dtype == torch.int64
+        and _can_fold_lightop_deepep_padding(
+            num_fused_shared_experts=num_fused_shared_experts,
+            expert_location_dispatch_info=expert_location_dispatch_info,
+            num_token_non_padded=num_token_non_padded,
+            device=router_logits.device,
+        )
+    )
+
     topk_ids, topk_weights, recorder_topk_ids = _post_process_topk_ids(
         topk_ids=topk_ids,
         topk_weights=topk_weights,
@@ -2995,6 +3082,7 @@ def select_experts(
         num_token_non_padded=num_token_non_padded,
         layer_id=layer_id,
         expert_location_dispatch_info=expert_location_dispatch_info,
+        gate_folded_deepep_padding=gate_folded_deepep_padding,
     )
     # if num_fused_shared_experts > 0 and _use_aiter:
     #     M, N = router_logits.shape
