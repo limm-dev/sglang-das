@@ -104,6 +104,7 @@ _is_npu = is_npu()
 
 
 class DeepseekModelNextN(nn.Module):
+    supports_cp_sharded_eagle_hidden = True
 
     def __init__(
         self,
@@ -273,6 +274,7 @@ class DeepseekModelNextN(nn.Module):
                 maybe_prefetch_full_attention_kv(forward_batch, 0)
             residual = None
             index_topk_share = IndexTopKShareState.from_mtp_carry(forward_batch)
+            seed_rows_gathered = False
             with get_global_expert_distribution_recorder().disable_this_region():
                 hidden_states, residual, topk_indices = self.decoder(
                     positions,
@@ -309,9 +311,17 @@ class DeepseekModelNextN(nn.Module):
                     and index_topk_share.should_publish
                     and topk_indices is not None
                 ):
-                    topk_indices = cp_gather_after_forward(topk_indices, forward_batch)
+                    if index_topk_share.consumes_only_seed_rows:
+                        topk_indices = index_topk_share.gather_cp_seed_rows(
+                            topk_indices
+                        )
+                        seed_rows_gathered = True
+                    else:
+                        topk_indices = cp_gather_after_forward(
+                            topk_indices, forward_batch
+                        )
             index_topk_share.update(topk_indices)
-            index_topk_share.publish()
+            index_topk_share.publish(seed_rows_gathered=seed_rows_gathered)
         finally:
             exit_stack.close()
 

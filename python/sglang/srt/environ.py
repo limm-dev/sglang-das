@@ -981,6 +981,7 @@ class Envs:
     SGLANG_GLM_PREFILL_ADD_RMS_ALIGN16 = EnvBool(False)
     SGLANG_GLM_PREFILL_ADD_RMS_ALIGN16_TRACE = EnvBool(False)
     SGLANG_GLM_PREFILL_SHARED_OVERLAP = EnvBool(False)
+    SGLANG_HCU_PREFILL_CP_SHARDED_EAGLE = EnvBool(True)
     SGLANG_HCU_MEGA_MOE_RUNTIME = EnvStr("deep_gemm")
 
     # ===================================================================

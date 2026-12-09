@@ -48,7 +48,36 @@ class IndexTopKShareState:
     def update(self, topk_indices: Optional[torch.Tensor]) -> None:
         self._topk_indices = topk_indices
 
-    def publish(self) -> None:
+    @property
+    def consumes_only_seed_rows(self) -> bool:
+        return (
+            self._forward_batch.eagle_hidden_is_cp_sharded
+            and not self.enabled
+            and self._seed_buf is not None
+        )
+
+    def gather_cp_seed_rows(self, indices: torch.Tensor) -> torch.Tensor:
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+        from sglang.srt.layers.cp.utils import cp_last_token_rows, get_cp_strategy
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        batch = self._forward_batch
+        backend = get_attn_backend()
+        row_bases = None
+        if (
+            getattr(backend, "use_fused_topk", False)
+            and backend.get_topk_transform_method(batch.forward_mode)
+            == TopkTransformMethod.RAGGED
+        ):
+            # This rank's flat KV excludes requests with no local query.
+            # Strip that rank's actual base before the seed changes owners.
+            row_bases = backend.forward_metadata.topk_indices_offset
+            batch.spec_info.dsa_seed_topk_request_relative = True
+        return get_cp_strategy().gather_rows(
+            indices, cp_last_token_rows(batch), row_bases=row_bases
+        )
+
+    def publish(self, *, seed_rows_gathered: bool = False) -> None:
         if self._topk_indices is None or not self.should_publish:
             return
         if self.enabled:
@@ -58,7 +87,7 @@ class IndexTopKShareState:
             sel = self._forward_batch.spec_info.dsa_seed_topk_select
             src = (
                 self._topk_indices[: seed_buf.shape[0]]
-                if sel is None
+                if sel is None or seed_rows_gathered
                 else self._topk_indices[sel]
             )
             seed_buf[: src.shape[0]].copy_(src)

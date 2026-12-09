@@ -588,6 +588,24 @@ class VocabParallelEmbedding(torch.nn.Module):
                 output_parallel = tensor_model_parallel_all_reduce(output_parallel)
         return output_parallel
 
+    def forward_cp_local(self, forward_batch, strategy):
+        module = torch.nn.modules.module
+        if (
+            self._forward_hooks
+            or self._forward_pre_hooks
+            or module._global_forward_hooks
+            or module._global_forward_pre_hooks
+        ):
+            return None
+
+        from sglang.srt.layers.cp.padding import pad_local_rows
+
+        metadata = forward_batch.attn_cp_metadata
+        num_tokens = metadata.total_seq_lens
+        local_ids = strategy.shard_local_tokens(forward_batch.input_ids[:num_tokens])
+        # The original embedding path pads with zero vectors, not token-0 vectors.
+        return pad_local_rows(self(local_ids), metadata, dim=0)
+
     def extra_repr(self) -> str:
         s = f"num_embeddings={self.num_embeddings_per_partition}"
         s += f", embedding_dim={self.embedding_dim}"

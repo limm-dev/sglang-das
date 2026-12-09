@@ -28,10 +28,13 @@ After all-gather, tokens are restored to the original order:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -43,11 +46,35 @@ from sglang.srt.layers.cp.base import (
     CPAttentionBackendKind,
 )
 from sglang.srt.layers.cp.padding import pad_local_rows
-from sglang.srt.layers.dp_attention import (
-    attn_cp_all_gather_into_tensor,
-    is_allocation_symmetric,
-)
+from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_hcu
+
+_UNPACK_DTYPES = {
+    torch.int8,
+    torch.uint8,
+    torch.bfloat16,
+    torch.float16,
+    torch.float32,
+    torch.int32,
+}
+
+
+@triton.jit
+def _unpack_interleaved(
+    gathered,
+    output,
+    rows,
+    rank_rows,
+    WIDTH: tl.constexpr,
+    CP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = offset // WIDTH
+    src_row = (row % CP) * rank_rows + row // CP
+    value = tl.load(gathered + src_row * WIDTH + offset % WIDTH, row < rows, other=0)
+    tl.store(output + offset, value, row < rows)
 
 
 @dataclass
@@ -170,15 +197,31 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         return self._gather_interleaved_tensor(x, forward_batch)
 
     def gather_packed_kv_cache_and_store(self, x, forward_batch, cache) -> None:
-        self._gather_interleaved_tensor(x, forward_batch, packed_cache=cache)
+        from sglang.kernels.ops.attention.dsa.prefill_micro_fusions import (
+            store_interleaved_packed_kv,
+        )
+
+        gathered = self.gather_packed_kv_rank_major(x, forward_batch)
+        store_interleaved_packed_kv(
+            gathered,
+            forward_batch.out_cache_loc,
+            cache,
+            self.cp_size,
+            gathered.shape[0] // self.cp_size,
+        )
+
+    def gather_packed_kv_rank_major(self, x, forward_batch) -> torch.Tensor:
+        """Leave packed rows in AllGather order for the cache writer."""
+        return self._gather_interleaved_tensor(x, forward_batch, rank_major=True)
 
     def _gather_interleaved_tensor(
-        self, x: Any, forward_batch, packed_cache: Optional[torch.Tensor] = None
+        self, x: Any, forward_batch, *, rank_major: bool = False
     ) -> Any:
         metadata = getattr(forward_batch, "attn_cp_metadata", None)
         if metadata is None:
             raise RuntimeError("Interleave CP gather requires attn_cp_metadata.")
 
+        group = get_parallel().attn_cp_group
         total_tokens = int(metadata.total_seq_lens)
         if total_tokens < 0:
             raise RuntimeError(
@@ -201,35 +244,88 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         if physical_rank_len == 0:
             return x.new_empty((0, *x.shape[1:]))
 
-        padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
-        padded_x[:local_logical_len] = x[:local_logical_len]
-
-        with use_symmetric_memory(
-            get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
+        if (
+            x.shape[0] == physical_rank_len
+            and x.is_contiguous()
+            and not torch.compiler.is_compiling()
+            and x.data_ptr() % 16 == 0
         ):
+            padded_x = x
+        else:
+            padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
+            padded_x[:local_logical_len] = x[:local_logical_len]
+
+        with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
             gathered = x.new_empty((self.cp_size * physical_rank_len, *x.shape[1:]))
-        attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
+        group.all_gather_into_tensor(gathered, padded_x)
 
-        if packed_cache is not None:
-            from sglang.kernels.ops.attention.dsa.prefill_micro_fusions import (
-                store_interleaved_packed_kv,
-            )
+        if rank_major:
+            return gathered
 
-            assert forward_batch.out_cache_loc.numel() == total_tokens
-            store_interleaved_packed_kv(
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        if (
+            x.is_cuda
+            and is_hcu()
+            and x.dtype in _UNPACK_DTYPES
+            and 0 < gathered.numel() < 2**31
+            and not torch.compiler.is_compiling()
+            and not get_is_capture_mode()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            width = math.prod(x.shape[1:])
+            output = x.new_empty((total_tokens, *x.shape[1:]))
+            _unpack_interleaved[(triton.cdiv(total_tokens * width, 1024),)](
                 gathered,
-                forward_batch.out_cache_loc,
-                packed_cache,
-                self.cp_size,
+                output,
+                total_tokens,
                 physical_rank_len,
+                width,
+                self.cp_size,
+                1024,
             )
-            return None
+            return output
 
         flat_indices = torch.arange(total_tokens, device=x.device)
         gather_indices = (
             flat_indices % self.cp_size
         ) * physical_rank_len + flat_indices // self.cp_size
         return gathered.index_select(0, gather_indices)
+
+    def gather_rows(self, x, global_row_indices: List[int], *, row_bases=None):
+        local_rows = [[] for _ in range(self.cp_size)]
+        for index in global_row_indices:
+            rank, row = index % self.cp_size, index // self.cp_size
+            local_rows[rank].append(row)
+
+        group = get_parallel().attn_cp_group
+        max_picked = max(map(len, local_rows))
+        rows = local_rows[self.cp_rank]
+        local = x.new_zeros((max_picked, *x.shape[1:]))
+        if rows:
+            src = slice(rows[0], rows[0] + 1) if len(rows) == 1 else rows
+            selected = x[src]
+            if row_bases is not None:
+                selected = torch.where(
+                    selected >= 0, selected - row_bases[src, None], selected
+                )
+            local[: len(rows)].copy_(selected)
+        with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
+            gathered = x.new_empty((self.cp_size * max_picked, *x.shape[1:]))
+        group.all_gather_into_tensor(gathered, local)
+
+        if len(global_row_indices) == 1:
+            offset = (global_row_indices[0] % self.cp_size) * max_picked
+            return gathered[offset : offset + 1]
+        offsets = [rank * max_picked for rank in range(self.cp_size)]
+        order = []
+        for index in global_row_indices:
+            rank = index % self.cp_size
+            order.append(offsets[rank])
+            offsets[rank] += 1
+        return gathered[order]
 
     def get_supported_attention_backend(self):
         return [CPAttentionBackendKind.DSA]

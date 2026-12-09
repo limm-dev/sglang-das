@@ -177,6 +177,7 @@ class LogitsProcessorOutput:
 
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
+    cp_sharded_eagle_hidden: Optional[torch.Tensor] = None
 
 
 @dataclasses.dataclass
@@ -225,6 +226,7 @@ class LogitsMetadata:
     # IDLE occurs in both draft decode and draft extend. Preserve the phase so
     # decode-only VP collectives are paired across active and idle ranks.
     spec_input_type: Optional[SpecInputType] = None
+    prefill_last_rows_gathered: bool = False
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -506,6 +508,10 @@ class LogitsProcessor(nn.Module):
         pruned_states_before_norm: Optional[torch.Tensor] = None
         aux_pruned_states = None
         token_to_seq_idx = []
+
+        if logits_metadata.prefill_last_rows_gathered:
+            # Eager CP already selected one row per request.
+            return hidden_states, None, None, None, None, token_to_seq_idx
 
         if (
             logits_metadata.forward_mode.is_decode_or_idle()
