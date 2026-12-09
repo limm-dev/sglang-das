@@ -56,6 +56,7 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.common import is_pin_memory_available
+from sglang.srt.utils.nvtx_utils import profile_method
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
@@ -147,6 +148,7 @@ def _build_physical_pages(
     )
 
 
+@profile_method("layersplit_dedup_main_kv_pages")
 def _compact_main_kv_pages(
     history_pages: torch.Tensor,
     current_pages: torch.Tensor,

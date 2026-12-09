@@ -538,14 +538,17 @@ class DeepseekV2MLP(nn.Module):
                 down_proj = self.down_proj
                 if (
                     supports_lightop_int8_input_quant(down_proj)
-                    and down_proj.input_is_parallel
+                    and (down_proj.input_is_parallel or down_proj.tp_size == 1)
                     and (not down_proj.reduce_results or down_proj.tp_size == 1)
                     and not down_proj.use_decode_attn_tp
                     and (silu_quant := _get_lightop_int8_silu_mul_quant()) is not None
                 ):
                     q_act, scale_act = silu_quant(gate_up)
                     quantized = (q_act, scale_act, gate_up.dtype)
-                    return down_proj(quantized)[0]
+                    if down_proj.input_is_parallel:
+                        return down_proj(quantized)[0]
+                    # A TP=1 projection has no sharding or reduction to perform.
+                    return down_proj.quant_method.apply(down_proj, quantized)
             x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
@@ -2649,6 +2652,9 @@ class DeepseekV2AttentionMLA(
         self,
         q_lora: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | _Int8LinearInput,
     ) -> torch.Tensor:
+        if isinstance(q_lora, tuple):
+            q = self.q_b_proj(q_lora)[0]
+            return q.view(-1, self.num_local_heads, self.qk_head_dim)
         if self._use_min_latency_q_b_gemm is None:
             self._use_min_latency_q_b_gemm = (
                 self._q_b_proj_verified_shape
