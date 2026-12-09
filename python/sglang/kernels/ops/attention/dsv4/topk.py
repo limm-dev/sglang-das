@@ -33,16 +33,25 @@ def _jit_topk_v1_module():
 
 @cache_once
 def _jit_topk_v2_module():
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Cannot JIT-compile topk_v2 during CUDA/HIP graph capture; warm up before capture."
+        )
     # v2 is universal: topk (<= 2048) is a runtime argument, not a compile-time
     # constant, so a single module serves every k.
+    cuda_wrappers = [
+        ("topk_transform_paged", "TopKKernel::transform_paged"),
+        ("topk_transform_ragged", "TopKKernel::transform_ragged"),
+        ("topk_plan", "TopKKernel::plan"),
+    ]
+    if is_hip_runtime():
+        cuda_wrappers.append(
+            ("topk_transform_ragged_hcu", "TopKKernel::transform_ragged_hcu")
+        )
     return load_jit(
         make_name("topk_v2"),
         cuda_files=["deepseek_v4/topk_v2.cuh"],
-        cuda_wrappers=[
-            ("topk_transform_paged", "TopKKernel::transform_paged"),
-            ("topk_transform_ragged", "TopKKernel::transform_ragged"),
-            ("topk_plan", "TopKKernel::plan"),
-        ],
+        cuda_wrappers=cuda_wrappers,
     )
 
 
@@ -113,6 +122,41 @@ def topk_transform_ragged_v2(
     """
     module = _jit_topk_v2_module()
     module.topk_transform_ragged(scores, seq_lens, row_starts, out_offsets, out_indices)
+
+
+def topk_transform_ragged_hcu(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    out_offsets: torch.Tensor,
+    row_starts: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Run HCU exact Top2048 and replace spilled rows on the device."""
+    num_rows = scores.shape[0]
+    out = scores.new_empty((num_rows, 2048), dtype=torch.int32)
+    if num_rows == 0:
+        return out
+
+    from lightop import fast_topk_transform_ragged_fused
+
+    with torch.cuda.device(scores.device):
+        module = _jit_topk_v2_module()
+        module.topk_transform_ragged_hcu(scores, seq_lens, row_starts, out_offsets, out)
+        spill = out[:, 0].eq(-2)
+        # Active fallback rows retain their original coordinates. Zero-length
+        # rows use zero coordinates.
+        fallback = fast_topk_transform_ragged_fused(
+            scores,
+            torch.where(spill, seq_lens, 0),
+            torch.where(spill, out_offsets, 0),
+            2048,
+            row_starts=(
+                torch.zeros_like(seq_lens)
+                if row_starts is None
+                else torch.where(spill, row_starts, 0)
+            ),
+        )
+        return torch.where(spill[:, None], fallback, out)
 
 
 def topk_transform_512_v2(
