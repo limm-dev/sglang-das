@@ -100,7 +100,7 @@ def _hcu_absorb_bmm(attn, x, weight, out=None, *, forward_batch=None):
 
 
 _LIGHTOP_FUSION_PHASES = frozenset(
-    p.strip() for p in envs.SGLANG_LIGHTOP_FUSION_PHASES.get().split(",")
+    p.strip() for p in envs.SGLANG_LIGHTOP_FUSION_PHASES.get().split(",") if p.strip()
 )
 if (
     _is_hcu

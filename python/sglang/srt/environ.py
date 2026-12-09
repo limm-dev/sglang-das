@@ -939,7 +939,7 @@ class Envs:
     SGLANG_HCU_ROPE_MAX_THREADS = EnvStr("256")
     SGLANG_HCU_SHARED_COMBINE_OVERLAP = EnvStr("0")
     SGLANG_HCU_COMBINE_OVERLAP_SMS = EnvStr("32")
-    SGLANG_LIGHTOP_FUSION_PHASES = EnvStr("verify")
+    SGLANG_LIGHTOP_FUSION_PHASES = EnvStr("verify,draft_decode,draft_extend")
     SGLANG_USE_LIGHTOP_MOE_SUM_MUL_ADD = EnvBool(False)
     SGLANG_USE_OPT_CAT = EnvBool(False)
     SGLANG_USE_FUSED_MLA_CAT = EnvBool(False)
