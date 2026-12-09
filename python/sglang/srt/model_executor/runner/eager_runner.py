@@ -473,8 +473,12 @@ class EagerRunner(BaseRunner):
             and forward_batch.multi_item_delimiter_indices is None
             and all(length > 0 for length in forward_batch.extend_seq_lens_cpu)
         ):
-            last_hidden = strategy.gather_rows(
-                hidden_states, cp_last_token_rows(forward_batch)
+            last_hidden = (
+                hidden_states[:0]
+                if target_handoff and forward_batch.skip_extend_logits_and_sample
+                else strategy.gather_rows(
+                    hidden_states, cp_last_token_rows(forward_batch)
+                )
             )
             logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
             logits_metadata.prefill_last_rows_gathered = True
