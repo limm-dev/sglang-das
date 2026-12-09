@@ -35,6 +35,7 @@ from sglang.srt.disaggregation.hidden_state import (
     get_pd_hidden_req_state as pd_hidden_state,
 )
 from sglang.srt.disaggregation.utils import (
+    all_reduce_cpu_flags,
     consensus_align_queue_items,
     poll_and_all_reduce_attn_cp_tp_group,
 )
@@ -1703,7 +1704,12 @@ class SchedulerPPMixin:
         return None
 
     def process_prealloc_queue(self: Scheduler, prealloc_rids: Optional[List[str]]):
-        if len(self.disagg_decode_prealloc_queue.retracted_queue) > 0:
+        retracted = bool(self.disagg_decode_prealloc_queue.retracted_queue)
+        if self.attn_tp_cpu_group.size() > 1:
+            retracted = all_reduce_cpu_flags(
+                [retracted], (self.attn_tp_cpu_group,), torch.distributed.ReduceOp.MAX
+            )[0]
+        if retracted:
             # if there are still retracted requests, we do not allocate new requests
             return [[], []]
 

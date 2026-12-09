@@ -1216,6 +1216,10 @@ class SchedulerDisaggregationPrefillMixin:
         running_batch: ScheduleBatch,
         last_batch: Optional[ScheduleBatch],
     ) -> NextBatchPlan:
+        pending_abort = self._pending_chunked_abort_req
+        if pending_abort is not None and _has_external_kv_failure(pending_abort):
+            # Batch-result processing owns the forward drain and transfer handoff.
+            self._pending_chunked_abort_req = None
         self.process_pending_chunked_abort()
 
         # HACK (byronhsu): reset the batch_is_full flag because we never enter update_running_batch which resets it
@@ -1738,12 +1742,20 @@ class SchedulerDisaggregationPrefillMixin:
                     req.time_stats.set_prefill_finished_time()
                 if self.chunked_req is req:
                     self.chunked_req = None
-                if has_inflight_overlap:
+                if req.inflight_middle_chunks > 0 or has_inflight_overlap:
                     # A later forward can still be reading this request's KV.
                     # Its result will see the abort and release once it drains.
                     req._pd_external_kv_abort = external_kv_reason
                     continue
                 req.finished_reason, req.to_finish = external_kv_reason, None
+                req._pd_external_kv_abort = None
+                if sender is not None:
+                    # Keep the room alive until inflight cleanup and PP failure
+                    # consensus have both seen this request.
+                    if req not in self.disagg_prefill_inflight_queue:
+                        self.disagg_prefill_inflight_queue.append(req)
+                        req.time_stats.set_prefill_transfer_queue_entry_time()
+                    continue
                 maybe_release_metadata_buffer(
                     req,
                     self.req_to_metadata_buffer_idx_allocator,
@@ -1752,8 +1764,6 @@ class SchedulerDisaggregationPrefillMixin:
                 if owns_kv:
                     release_kv_cache(req, self.tree_cache, is_insert=False)
                 req.pending_bootstrap = False
-                req.disagg_kv_sender = None
-                req._pd_external_kv_abort = None
                 req.time_stats.set_completion_time()
                 self.output_streamer.stream_output([req], req.return_logprob)
                 continue
@@ -1938,11 +1948,19 @@ class SchedulerDisaggregationPrefillMixin:
         for req, poll, all_pending, any_pending, aborted in zip(
             queue, polls, pending_all, pending_any, aborted_any
         ):
+            if is_external_kv_load_failure(req):
+                if transfer_status is not None and req.rid not in failed_rids:
+                    continue
+                if poll not in (KVPoll.Success, KVPoll.Failed):
+                    continue
+                self.handle_inflight_transfer_failure(req)
+                req.pending_bootstrap = False
+                done_reqs.append(req)
+                continue
+
             if transfer_status is not None:
                 if req.rid in failed_rids or aborted:
-                    if is_external_kv_load_failure(req):
-                        req.update_finish_state()
-                    elif not isinstance(req.finished_reason, FINISH_ABORT):
+                    if not isinstance(req.finished_reason, FINISH_ABORT):
                         prepare_abort(
                             req,
                             (
@@ -1952,8 +1970,7 @@ class SchedulerDisaggregationPrefillMixin:
                             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
                         )
                     if not all_pending and poll not in (KVPoll.Success, KVPoll.Failed):
-                        if any_pending:
-                            req.disagg_kv_sender.abort()
+                        req.disagg_kv_sender.abort()
                         continue
                     if not any_pending:
                         self.handle_inflight_transfer_failure(req)
@@ -2061,6 +2078,8 @@ class SchedulerDisaggregationPrefillMixin:
                     None,
                 ),
             )
+            if is_external_kv_load_failure(req):
+                req.disagg_kv_sender = None
 
         self.disagg_prefill_inflight_queue = [
             req for req in self.disagg_prefill_inflight_queue if req.rid not in removed
@@ -2088,7 +2107,16 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             logger.warning(error_message)
         req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
-        release_kv_cache(req, self.tree_cache)  # unlock the tree
+        if is_external_kv_load_failure(req):
+            if (
+                req.req_pool_idx is not None
+                or req.kv is not None
+                or req.mamba_pool_idx is not None
+            ):
+                release_kv_cache(req, self.tree_cache, is_insert=False)
+            req.update_finish_state()
+        else:
+            release_kv_cache(req, self.tree_cache)  # unlock the tree
         if not isinstance(req.finished_reason, FINISH_ABORT):
             prepare_abort(
                 req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
@@ -2120,10 +2148,10 @@ class SchedulerDisaggregationPrefillMixin:
 
         for req, poll in zip(queue, polls):
             maybe_release_pd_hidden_rows_on_hidden_done(req, pd_hidden_pool)
-            if poll == KVPoll.Success:
-                success_rids.append(req.rid)
-            elif poll == KVPoll.Failed:
+            if poll == KVPoll.Failed or is_external_kv_load_failure(req):
                 failed_rids.append(req.rid)
+            elif poll == KVPoll.Success:
+                success_rids.append(req.rid)
 
         return success_rids, failed_rids
 
