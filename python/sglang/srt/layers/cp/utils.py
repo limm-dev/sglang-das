@@ -15,6 +15,7 @@
 """Public import facade and runtime helpers for context parallel strategies."""
 
 from contextlib import contextmanager
+from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from sglang.srt.layers.cp.base import (
@@ -262,6 +263,11 @@ def cp_gather_after_forward(x: Any, forward_batch, stream: Optional[Any] = None)
     return strategy.gather_hidden_states(x, forward_batch, stream)
 
 
+def cp_last_token_rows(forward_batch) -> list[int]:
+    # CPU lengths mirror extend_seq_lens, avoiding a GPU readback before gathering.
+    return [end - 1 for end in accumulate(forward_batch.extend_seq_lens_cpu)]
+
+
 def cp_materialize_global_token_order(
     x: Any, forward_batch, stream: Optional[Any] = None
 ):
@@ -285,15 +291,17 @@ def cp_shard_model_inputs(
     complete_hidden_states: Any,
     complete_position_ids: Any,
     forward_batch,
+    *,
+    input_embeds_cp_sharded: bool = False,
 ):
     """Restore the shared batch so logits processing keeps full-batch metadata."""
     assert is_cp_v2_active(forward_batch)
     # PP activation proxies already carry this CP rank's slice.
-    sharded_hidden_states = (
-        cp_shard_hidden_states(complete_hidden_states, forward_batch)
-        if complete_hidden_states is not None
-        else None
-    )
+    sharded_hidden_states = complete_hidden_states
+    if complete_hidden_states is not None and not input_embeds_cp_sharded:
+        sharded_hidden_states = cp_shard_hidden_states(
+            complete_hidden_states, forward_batch
+        )
     sharded_positions = cp_shard_position_ids(complete_position_ids, forward_batch)
 
     spec_info = getattr(forward_batch, "spec_info", None)
@@ -301,8 +309,14 @@ def cp_shard_model_inputs(
     spec_hidden_states_backup = None
     if (
         spec_hidden_states is not None
+        and not getattr(forward_batch, "eagle_hidden_is_cp_sharded", False)
         and complete_hidden_states is not None
-        and spec_hidden_states.shape[0] == complete_hidden_states.shape[0]
+        and spec_hidden_states.shape[0]
+        == (
+            forward_batch.input_ids
+            if input_embeds_cp_sharded
+            else complete_hidden_states
+        ).shape[0]
     ):
         spec_hidden_states_backup = spec_hidden_states
         spec_info.hidden_states = cp_shard_hidden_states(

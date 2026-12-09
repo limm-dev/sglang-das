@@ -41,6 +41,11 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
+from sglang.srt.layers.cp.utils import (
+    InterleaveCPStrategy,
+    enable_cp_v2,
+    get_cp_strategy,
+)
 from sglang.srt.layers.moe.utils import (
     draft_model_build_scope,
     speculative_moe_a2a_backend_context,
@@ -60,6 +65,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     ForwardMode,
     PPProxyTensors,
+    get_server_return_hidden_states_mode,
 )
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.runner import (
@@ -989,9 +995,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     def _draft_extend_for_prefill(
         self,
         batch: ScheduleBatch,
-        target_hidden_states: torch.Tensor,
+        target_hidden_states: Optional[torch.Tensor],
         next_token_ids: torch.Tensor,
         mm_input_embeds: Optional[torch.Tensor] = None,
+        *,
+        cp_sharded_eagle_hidden: Optional[torch.Tensor] = None,
     ):
         """
         Run draft model extend to correctly fill the KV cache.
@@ -1019,7 +1027,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Draft-extend spec_info for the extend forward; carries only
         # hidden_states + shape info.
         batch.spec_info = EagleDraftExtendInput(
-            hidden_states=target_hidden_states,
+            hidden_states=(
+                cp_sharded_eagle_hidden
+                if cp_sharded_eagle_hidden is not None
+                else target_hidden_states
+            ),
             # draft mode is same with decode mode, only 1 token per req
             num_tokens_per_req=1,
             num_tokens_for_logprob_per_req=1,
@@ -1040,6 +1052,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return_hidden_states_before_norm=self.need_hidden_states_before_norm,
         )
         forward_batch.return_logprob = False
+        forward_batch.eagle_hidden_is_cp_sharded = cp_sharded_eagle_hidden is not None
         if mm_input_embeds is not None:
             forward_batch.mm_input_embeds = mm_input_embeds
 
@@ -1078,19 +1091,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if seed_from_extend:
             prefill_dsa_topk = self.dsa_extend_topk_buf[:bs].clone()
             backend = self.draft_extend_attn_backend
-            if (
+            request_relative = getattr(
+                forward_batch.spec_info, "dsa_seed_topk_request_relative", False
+            )
+            if request_relative or (
                 getattr(backend, "use_fused_topk", False)
                 and backend.get_topk_transform_method(forward_batch.forward_mode)
                 == TopkTransformMethod.RAGGED
             ):
-                # Ragged TopK addresses concatenated logical KV; draft decode
-                # needs physical slots, including for requests sharing a prefix.
-                seq_lens = forward_batch.seq_lens[:bs]
-                kv_starts = torch.cumsum(seq_lens, dim=0) - seq_lens
+                # Draft decode needs physical slots, including shared prefixes.
                 valid = prefill_dsa_topk >= 0
-                logical_positions = torch.where(
-                    valid, prefill_dsa_topk - kv_starts[:, None], 0
-                ).long()
+                if not request_relative:
+                    seq_lens = forward_batch.seq_lens[:bs]
+                    kv_starts = torch.cumsum(seq_lens, dim=0) - seq_lens
+                    prefill_dsa_topk = prefill_dsa_topk - kv_starts[:, None]
+                logical_positions = torch.where(valid, prefill_dsa_topk, 0).long()
                 physical_slots = self.req_to_token_pool.req_to_token[
                     forward_batch.req_pool_indices[:bs, None].long(),
                     logical_positions,
@@ -1405,12 +1420,49 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 if self.speculative_algorithm.is_standalone()
                 else CaptureHiddenMode.FULL
             )
-            batch_output = self.target_worker.forward_batch_generation(
-                batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-                capture_hidden_mode=target_capture_mode,
-                return_hidden_states_before_norm=self.need_hidden_states_before_norm,
-            )
+            if (
+                is_hcu()
+                and envs.SGLANG_HCU_PREFILL_CP_SHARDED_EAGLE.get()
+                and enable_cp_v2()
+                and batch.forward_mode.is_context_parallel_extend()
+                and isinstance(get_cp_strategy(), InterleaveCPStrategy)
+                and get_parallel().pp_size == 1
+                and self.server_args.dp_size == 1
+                and target_capture_mode == CaptureHiddenMode.FULL
+                and batch.return_hidden_states_mode == CaptureHiddenMode.NULL
+                and get_server_return_hidden_states_mode() == CaptureHiddenMode.NULL
+                and not self.need_hidden_states_before_norm
+                and getattr(
+                    getattr(self.draft_worker.draft_runner.model, "model", None),
+                    "supports_cp_sharded_eagle_hidden",
+                    False,
+                )
+                # Draft CP graph buffers expect global hidden states.
+                and not getattr(
+                    self.draft_worker.draft_runner.prefill_cuda_graph_runner,
+                    "enable_cp_v2_bcg_capture",
+                    False,
+                )
+            ):
+                target_runner = self.target_worker.model_runner
+                self.target_worker.set_hicache_consumer(batch.hicache_consumer_index)
+                forward_batch = ForwardBatch.init_new(
+                    batch,
+                    target_runner,
+                    capture_hidden_mode=target_capture_mode,
+                    return_hidden_states_before_norm=False,
+                )
+                forward_batch.accept_cp_sharded_eagle_hidden = True
+                batch_output = self.target_worker.forward_batch_generation(
+                    None, forward_batch=forward_batch
+                )
+            else:
+                batch_output = self.target_worker.forward_batch_generation(
+                    batch,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                    capture_hidden_mode=target_capture_mode,
+                    return_hidden_states_before_norm=self.need_hidden_states_before_norm,
+                )
 
             # Spec_v2 convention: batch.seq_lens = length BEFORE this iter's tokens.
             # Extend processed L prompt tokens; next verify iter expects same L.
@@ -1430,14 +1482,20 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 speculative_moe_a2a_backend_context(),
                 spec_stage_span("draft_extend"),
             ):
+                cp_sharded_eagle_hidden = getattr(
+                    batch_output.logits_output, "cp_sharded_eagle_hidden", None
+                )
                 batch_output.next_draft_input = (
                     self.draft_worker._draft_extend_for_prefill(
                         batch,
                         batch_output.logits_output.hidden_states,
                         batch_output.next_token_ids,
                         batch_output.logits_output.mm_input_embeds,
+                        cp_sharded_eagle_hidden=cp_sharded_eagle_hidden,
                     )
                 )
+                if cp_sharded_eagle_hidden is not None:
+                    batch_output.logits_output.cp_sharded_eagle_hidden = None
                 return batch_output
         else:
             self.activate_step_by_batch(batch.seq_lens.shape[0])

@@ -31,6 +31,7 @@ ScheduleBatch -> ForwardBatch
 from __future__ import annotations
 
 import hashlib
+import os
 import warnings
 from dataclasses import dataclass
 from enum import IntEnum, auto
@@ -503,6 +504,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # === Per-forward overrides passed explicitly to init_new ===
     capture_hidden_mode: CaptureHiddenMode = None
+    # Internal EAGLE prefill handoff. External hidden capture keeps global rows.
+    accept_cp_sharded_eagle_hidden: bool = False
+    eagle_hidden_is_cp_sharded: bool = False
     # For hidden states before normal
     return_hidden_states_before_norm: bool = False
 
@@ -754,6 +758,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if (
             model_runner.server_args.disaggregation_mode == "prefill"
             and get_parallel().attn_cp_size > 1
+            and (
+                model_runner.server_args.dp_size != 1
+                or int(os.getenv("SGLANG_PD_HIDDEN_POOL_TOKENS") or 0) > 0
+            )
         ):
             gathered_capture_layers = [None] * get_parallel().attn_cp_size
             torch.distributed.all_gather_object(
@@ -1710,7 +1718,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 spec_info.num_accept_tokens = self._pad_tensor_to_size(
                     spec_info.num_accept_tokens, bs
                 )
-            if spec_info.hidden_states is not None:
+            if (
+                spec_info.hidden_states is not None
+                and not self.eagle_hidden_is_cp_sharded
+            ):
                 spec_info.hidden_states = self._pad_tensor_to_size(
                     spec_info.hidden_states, num_tokens
                 )
@@ -1798,7 +1809,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                if logits_output.hidden_states is not None:
+                    logits_output.hidden_states = logits_output.hidden_states[:bs]
 
             if hasattr(self, "hidden_states_backup"):
                 self.spec_info.hidden_states = self.hidden_states_backup

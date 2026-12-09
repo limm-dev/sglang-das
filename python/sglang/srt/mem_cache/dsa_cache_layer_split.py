@@ -1047,14 +1047,24 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         )
 
     def set_packed_mla_kv_buffer(
-        self, layer: RadixAttention, loc: torch.Tensor, packed_kv: torch.Tensor
+        self,
+        layer: RadixAttention,
+        loc: torch.Tensor,
+        packed_kv: torch.Tensor,
+        *,
+        cp_size: int = 1,
     ) -> None:
+        """Write packed rows from CP rank order; cp_size=1 uses token order."""
         self._set_main_kv_rows(
-            layer.layer_id, loc, self._write_packed_mla_kv_buffer, packed_kv
+            layer.layer_id, loc, self._write_packed_mla_kv_buffer, packed_kv, cp_size
         )
 
     def _write_packed_mla_kv_buffer(
-        self, buffer: torch.Tensor, loc: torch.Tensor, packed_kv: torch.Tensor
+        self,
+        buffer: torch.Tensor,
+        loc: torch.Tensor,
+        packed_kv: torch.Tensor,
+        cp_size: int,
     ) -> None:
         from sglang.kernels.ops.attention.dsa.prefill_micro_fusions import (
             store_interleaved_packed_kv,
@@ -1062,7 +1072,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
 
         assert self.dsa_kv_cache_store_fp8
         cache = buffer.view(torch.uint8).view(-1, self.kv_cache_dim)
-        store_interleaved_packed_kv(packed_kv, loc, cache, 1, packed_kv.shape[0])
+        store_interleaved_packed_kv(
+            packed_kv, loc, cache, cp_size, packed_kv.shape[0] // cp_size
+        )
 
     def _set_main_kv_rows(self, layer_id: int, loc: torch.Tensor, write, *values):
         self._acquire_main_kv_scratch()

@@ -98,11 +98,11 @@ def use_fused_kv_producer(attn, batch, latent):
         and min(logical) > 0
     ):
         return False
-    from lightop import rmsnorm
-
-    if 256 not in getattr(rmsnorm.op, "MLA_ROPE_SUPPORTED_Q_HEAD_STRIDES", ()):
-        raise RuntimeError("GLM prefill KV fusion requires LightOp Q head stride 256")
-    return True
+    try:
+        from lightop import rmsnorm
+    except ImportError:
+        return False
+    return 256 in getattr(rmsnorm.op, "MLA_ROPE_SUPPORTED_Q_HEAD_STRIDES", ())
 
 
 def fuse_kv_rope_store(attn, batch, positions, query_nope, query_rope, latent):
@@ -141,20 +141,31 @@ def fuse_kv_rope_store(attn, batch, positions, query_nope, query_rope, latent):
     with torch.profiler.record_function("glm_prefill_packed_kv_cp_gather_store"):
         pool = get_token_to_kv_pool()
         strategy = get_cp_strategy()
+        direct_store = (
+            envs.SGLANG_GLM_OPT_PREFILL.get()
+            or envs.SGLANG_GLM_PREFILL_PACKED_KV_DIRECT_STORE.get()
+        )
+        loc = batch.out_cache_loc
         if type(pool) is LayerSplitDSATokenToKVPool:
-            full_kv = strategy.gather_kv_cache(packed_kv, batch)
-            pool.set_packed_mla_kv_buffer(attn.attn_mqa, batch.out_cache_loc, full_kv)
+            rows = (
+                strategy.gather_packed_kv_rank_major(packed_kv, batch)
+                if direct_store
+                else strategy.gather_kv_cache(packed_kv, batch)
+            )
+            pool.set_packed_mla_kv_buffer(
+                attn.attn_mqa,
+                loc,
+                rows,
+                cp_size=strategy.cp_size if direct_store else 1,
+            )
         else:
             cache = pool.get_key_buffer(attn.attn_mqa.layer_id)
             cache_bytes = cache.view(torch.uint8).view(-1, 656)
-            if (
-                envs.SGLANG_GLM_OPT_PREFILL.get()
-                or envs.SGLANG_GLM_PREFILL_PACKED_KV_DIRECT_STORE.get()
-            ):
+            if direct_store:
                 strategy.gather_packed_kv_cache_and_store(packed_kv, batch, cache_bytes)
             else:
                 full_kv = strategy.gather_kv_cache(packed_kv, batch)
-                cache_bytes.index_copy_(0, batch.out_cache_loc, full_kv)
+                cache_bytes.index_copy_(0, loc, full_kv)
     report(attn, "KV RMSNorm + Q/K RoPE + FP8 store; packed CP exchange")
     # Only the prefix path is eligible: its attention already reads quantized
     # cache rows. A cold prefill must keep the original unquantized BF16 K path.

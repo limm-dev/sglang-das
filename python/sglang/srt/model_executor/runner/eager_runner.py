@@ -25,20 +25,30 @@ import torch
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
+from sglang.srt.layers.cp.padding import pad_local_rows
 from sglang.srt.layers.cp.utils import (
+    InterleaveCPStrategy,
     cp_gather_after_forward,
+    cp_last_token_rows,
     cp_shard_model_inputs,
+    get_cp_strategy,
     is_cp_v2_active,
     prepare_cp_forward,
 )
+from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_eager_registry,
 )
 from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
     create_chunked_prefix_cache_kv_indices,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import (
+    CaptureHiddenMode,
+    ForwardBatch,
+    PPProxyTensors,
+)
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
     forward_context,
@@ -59,7 +69,7 @@ from sglang.srt.runtime_context import (
     max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
 )
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hcu, is_hip
 from sglang.srt.utils.common import (
     ceil_align,
     get_eager_max_batch_size,
@@ -378,12 +388,26 @@ class EagerRunner(BaseRunner):
         rank-local slice, then gather hidden states before the logits step.
         """
         model = self.model_runner.model
-
+        strategy = get_cp_strategy()
         input_embeds = kwargs.get("input_embeds")
+        input_embeds_cp_sharded = False
         if input_embeds is None and kwargs.get("pp_proxy_tensors") is None:
-            input_embeds = model.get_input_embeddings()(forward_batch.input_ids)
+            embed_tokens = model.get_input_embeddings()
+            if (
+                is_hcu()
+                and isinstance(strategy, InterleaveCPStrategy)
+                and isinstance(embed_tokens, VocabParallelEmbedding)
+                and embed_tokens.tp_size == 1
+            ):
+                input_embeds = embed_tokens.forward_cp_local(forward_batch, strategy)
+                input_embeds_cp_sharded = input_embeds is not None
+            if input_embeds is None:
+                input_embeds = embed_tokens(forward_batch.input_ids)
         with cp_shard_model_inputs(
-            input_embeds, forward_batch.positions, forward_batch
+            input_embeds,
+            forward_batch.positions,
+            forward_batch,
+            input_embeds_cp_sharded=input_embeds_cp_sharded,
         ) as (sharded_input_embeds, sharded_positions):
             model_kwargs = {"input_embeds": sharded_input_embeds}
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
@@ -406,6 +430,41 @@ class EagerRunner(BaseRunner):
                 else hidden_states
             )
 
+        logits_from_body_output = getattr(model, "logits_from_body_output", None)
+        logits_processor = getattr(model, "logits_processor", None)
+        target_handoff = forward_batch.accept_cp_sharded_eagle_hidden
+        if (
+            (target_handoff or forward_batch.eagle_hidden_is_cp_sharded)
+            and isinstance(strategy, InterleaveCPStrategy)
+            and not capture_aux_hidden_states
+            and logits_from_body_output is None
+            and isinstance(logits_processor, LogitsProcessor)
+            and isinstance(hidden_states, torch.Tensor)
+            and not forward_batch.return_logprob
+            and not forward_batch.return_pooled_hidden_states
+            and not forward_batch.pd_hidden_capture_layer_ids
+            and forward_batch.multi_item_delimiter_indices is None
+            and all(length > 0 for length in forward_batch.extend_seq_lens_cpu)
+        ):
+            last_hidden = strategy.gather_rows(
+                hidden_states, cp_last_token_rows(forward_batch)
+            )
+            logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            logits_metadata.prefill_last_rows_gathered = True
+            if target_handoff:
+                logits_metadata.capture_hidden_mode = CaptureHiddenMode.NULL
+            output = logits_processor(
+                forward_batch.input_ids, last_hidden, model.lm_head, logits_metadata
+            )
+            if target_handoff:
+                metadata = forward_batch.attn_cp_metadata
+                logical_rows = metadata.per_rank_logical_token[strategy.cp_rank]
+                # NextN expects zeros in the physical padding, just as after re-sharding.
+                output.cp_sharded_eagle_hidden = pad_local_rows(
+                    hidden_states[:logical_rows], metadata, dim=0
+                )
+            return output
+
         stream = torch.cuda.current_stream()
         hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
         # DSpark aux tensors ride the same CP token split; gather them the same way.
@@ -421,7 +480,6 @@ class EagerRunner(BaseRunner):
                 ]
         # Models with a model-specific logits contract (DSV4: DSpark/PD aux
         # packing) finish from the gathered body output themselves.
-        logits_from_body_output = getattr(model, "logits_from_body_output", None)
         if logits_from_body_output is not None:
             body_output = (
                 (hidden_states, aux_hidden_states)
