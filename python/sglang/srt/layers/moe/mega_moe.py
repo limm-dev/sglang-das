@@ -326,7 +326,25 @@ def _get_mega_moe_symm_buffer(
     return buf
 
 
-def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
+def _dispatch_num_tokens(num_tokens: int, forward_batch: Optional[ForwardBatch]) -> int:
+    if forward_batch is not None:
+        from sglang.srt.speculative.draft_prefill_plan import get_draft_prefill_plan
+
+        prefill_plan = get_draft_prefill_plan(forward_batch)
+        if prefill_plan is not None:
+            return prefill_plan.max_rank_rows
+    global_num_tokens = get_dp_global_num_tokens()
+    # DSA CP already split the padded batch into rank-local rows.
+    if global_num_tokens and not is_dsa_enable_prefill_cp():
+        return max(global_num_tokens)
+    return num_tokens
+
+
+def should_use_mega_moe(
+    moe: DeepseekV2MoE,
+    hidden_states: torch.Tensor,
+    forward_batch: Optional[ForwardBatch] = None,
+) -> bool:
     if not get_moe_a2a_backend().is_megamoe():
         return False
     if not getattr(moe.experts, "_mega_moe_weights_built", False):
@@ -348,11 +366,7 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
             raise RuntimeError("HCU INT4 MegaMoE requires --disable-cuda-graph")
         return not _IS_HCU or _is_standalone_megamoe_runtime()
 
-    global_num_tokens = get_dp_global_num_tokens()
-    if global_num_tokens and not is_dsa_enable_prefill_cp():
-        max_tokens_per_rank = max(global_num_tokens)
-    else:
-        max_tokens_per_rank = hidden_states.shape[0]
+    max_tokens_per_rank = _dispatch_num_tokens(hidden_states.shape[0], forward_batch)
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     return max_tokens_per_rank <= cap
 
@@ -367,6 +381,7 @@ def forward_mega_moe(
     is_w4a8 = getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False)
     eager_w4a8_overlap = (
         is_w4a8
+        and num_tokens > 0
         and _IS_HCU
         and hidden_states.is_cuda
         and os.getenv("SGLANG_HCU_W4A8_SHARED_OVERLAP", "0") == "1"
@@ -405,8 +420,10 @@ def forward_mega_moe(
         )
         mega_stream_ctx = torch.cuda.stream(overlap_stream)
     else:
-        shared_output = moe._forward_shared_experts(
-            hidden_states, forward_batch=forward_batch
+        shared_output = (
+            moe._forward_shared_experts(hidden_states, forward_batch=forward_batch)
+            if num_tokens > 0
+            else None
         )
         mega_stream_ctx = nullcontext()
 
@@ -478,15 +495,7 @@ def _run_mega_routed(
     num_max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
-    global_num_tokens = get_dp_global_num_tokens()
-    # CP has already split the padded prefill batch across attention ranks at
-    # this point. Using the DP-global token count here would size and select
-    # the MegaMoE dispatch as if every CP rank still owned the full batch.
-    dispatch_num_tokens = (
-        max(global_num_tokens)
-        if global_num_tokens and not is_dsa_enable_prefill_cp()
-        else num_tokens
-    )
+    dispatch_num_tokens = _dispatch_num_tokens(num_tokens, forward_batch)
     assert dispatch_num_tokens <= num_max_tokens_per_rank, (
         f"mega MoE: max_tokens_per_rank={dispatch_num_tokens} exceeds cap "
         f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="

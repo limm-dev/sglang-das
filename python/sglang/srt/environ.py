@@ -972,6 +972,7 @@ class Envs:
     SGLANG_OPT_SWA_EVICT_DROP_PAGE_MARGIN = EnvBool(False)
     # Framework optimizations; external library switches remain independent.
     SGLANG_GLM_OPT_PREFILL = EnvBool(False)
+    SGLANG_GLM_DRAFT_PREFILL_TAIL_ROWS = EnvBool(False)
     SGLANG_GLM_OPT_DECODE = EnvBool(False)
     SGLANG_GLM_PREFILL_KV_ROPE_STORE = EnvBool(False)
     SGLANG_GLM_PREFILL_PACKED_KV_DIRECT_STORE = EnvBool(False)

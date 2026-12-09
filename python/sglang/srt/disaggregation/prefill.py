@@ -1789,6 +1789,10 @@ class SchedulerDisaggregationPrefillMixin:
                     advance_logprob_pt(i, req)
                     continue
 
+                if result.prefill_output_valid is not None:
+                    assert result.prefill_output_valid[
+                        i
+                    ], "PD handoff requires a completed NextN row"
                 req.output_ids.append(next_token_id)
                 maybe_cache_unfinished_req(req, self.tree_cache)
                 self.disagg_prefill_inflight_queue.append(req)

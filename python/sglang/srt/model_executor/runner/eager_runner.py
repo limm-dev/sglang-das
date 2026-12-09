@@ -35,7 +35,11 @@ from sglang.srt.layers.cp.utils import (
     is_cp_v2_active,
     prepare_cp_forward,
 )
-from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
@@ -69,6 +73,7 @@ from sglang.srt.runtime_context import (
     max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
 )
+from sglang.srt.speculative.draft_prefill_plan import get_draft_prefill_plan
 from sglang.srt.utils import is_hcu, is_hip
 from sglang.srt.utils.common import (
     ceil_align,
@@ -76,13 +81,13 @@ from sglang.srt.utils.common import (
     require_mlp_sync,
 )
 from sglang.srt.utils.device_timer import device_timer_ctx
+from sglang.srt.utils.nvtx_utils import profile_range
 
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
@@ -389,6 +394,7 @@ class EagerRunner(BaseRunner):
         """
         model = self.model_runner.model
         strategy = get_cp_strategy()
+        prefill_plan = get_draft_prefill_plan(forward_batch)
         input_embeds = kwargs.get("input_embeds")
         input_embeds_cp_sharded = False
         if input_embeds is None and kwargs.get("pp_proxy_tensors") is None:
@@ -428,6 +434,27 @@ class EagerRunner(BaseRunner):
                 (hidden_states, aux_hidden_states)
                 if capture_aux_hidden_states
                 else hidden_states
+            )
+
+        if prefill_plan is not None:
+            with profile_range(
+                f"draft_prefill_tail_rows batch={len(prefill_plan.complete)} "
+                f"complete={prefill_plan.num_queries} local={prefill_plan.num_local_queries} "
+                f"sharded_hidden={forward_batch.eagle_hidden_is_cp_sharded}"
+            ):
+                hidden_states = prefill_plan.gather(hidden_states)
+            if prefill_plan.num_queries == 0:
+                return LogitsProcessorOutput(
+                    next_token_logits=hidden_states.new_empty(
+                        (0, model.config.vocab_size), dtype=torch.float32
+                    ),
+                    hidden_states=hidden_states,
+                )
+            # Only the LM-head rows are compact; KV writers retained full rows.
+            logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            logits_metadata.prefill_last_rows_gathered = True
+            return model.logits_processor(
+                forward_batch.input_ids, hidden_states, model.lm_head, logits_metadata
             )
 
         logits_from_body_output = getattr(model, "logits_from_body_output", None)
