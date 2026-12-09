@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -242,7 +243,19 @@ def _hcu_mqa_logits(
     if kv.dtype == torch.bfloat16 and kv.ndim == 3:
         # The cache accessor retains a singleton KV head; LightOp BF16 uses [N, D].
         kv = kv.squeeze(1)
-    return lightop_attention.mqa_logits(
+    m, n = q.shape[0], kv.shape[0]
+    d_out = None
+    if (
+        m > 0
+        and n >= 4096
+        and n % 4 != 0
+        and envs.SGLANG_OPT_USE_TOPK_V2.get()
+        and os.environ.get("LIGHTOP_MQA_LOGITS_BETA") == "1"
+    ):
+        # Pad non-4-aligned rows only under Beta, which honors D_out.stride(0).
+        d_out = torch.empty((m, ceil_align(n, 4)), dtype=torch.float32, device=q.device)
+
+    out = lightop_attention.mqa_logits(
         q,
         kv,
         weights,
@@ -252,7 +265,9 @@ def _hcu_mqa_logits(
         # TopK only reads [ks, ke). clean_logit writes -inf over the whole
         # concatenated rectangle and is a separate kernel from the GEMM.
         clean_logit=False,
+        D_out=d_out,
     )
+    return out[:m, :n] if out.shape != (m, n) else out
 
 
 def rotate_activation(x: torch.Tensor, apply_scale: bool = True) -> torch.Tensor:
