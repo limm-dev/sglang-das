@@ -1543,6 +1543,16 @@ def remote_instance_transfer_engine_enabled(load_format: str | None = None) -> b
     return remote_instance_transfer_engine_of(get_model(), load_format)
 
 
+def prefill_tail_absorb_token_limit(chunk: int, max_tokens: int) -> int:
+    from sglang.srt.environ import envs
+
+    return (
+        min(chunk + envs.SGLANG_PREFILL_TAIL_ABSORB_SLACK.get(), max_tokens or 0)
+        if chunk
+        else 0
+    )
+
+
 def max_prefill_buffer_tokens() -> int:
     """The prefill-buffer ceiling: ``chunked_prefill_size``, except PP dynamic
     chunking can grow chunks toward ``max_prefill_tokens`` and probe at 1.25x.
@@ -1560,7 +1570,12 @@ def max_prefill_buffer_tokens() -> int:
         if schedule.chunked_prefill_size and schedule.chunked_prefill_size > 0
         else 0
     )
-    tokens = chunked
+    tail = prefill_tail_absorb_token_limit(chunked, schedule.max_prefill_tokens)
+    tokens = (
+        tail
+        if tail > chunked and get_disagg().disaggregation_mode == "prefill"
+        else chunked
+    )
     if (
         schedule.enable_dynamic_chunking
         and _configured_parallel("pp_size") > 1

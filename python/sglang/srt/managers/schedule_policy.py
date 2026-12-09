@@ -5,7 +5,7 @@ from array import array
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
-from sglang.srt.runtime_context import get_disagg
+from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
 from sglang.srt.utils import get_bool_env_var, is_hip
 
 _ROUTING_KEY_POLICY_DEBUG_LOG = get_bool_env_var("SGLANG_ROUTING_KEY_POLICY_DEBUG_LOG")
@@ -37,6 +37,8 @@ import torch
 
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.layers.attention.dsa.utils import is_dsa_prefill_cp_in_seq_split
+from sglang.srt.layers.cp.padding import get_cp_padding_align_size
+from sglang.srt.layers.cp.utils import enable_cp_v2, get_cp_strategy
 from sglang.srt.layers.utils.cp_utils import is_prefill_context_parallel_enabled
 from sglang.srt.managers.schedule_batch import (
     Req,
@@ -528,9 +530,14 @@ class PrefillAdder:
         dllm_config: Optional[DllmConfig] = None,
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
+        tail_absorb_limit: int = 0,
+        min_split_tokens: int = 0,
     ):
         self.page_size = page_size
         self.prefill_tile_block_m = prefill_tile_block_m
+        self.tail_absorb_limit = 0 if num_mixed_decode_tokens else tail_absorb_limit
+        self.min_split_tokens = min_split_tokens
+        self.tail_absorbed = False
         self.tree_cache = tree_cache
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.running_batch = running_batch
@@ -1028,6 +1035,48 @@ class PrefillAdder:
             else AddReqResult.CONTINUE
         )
 
+    def _can_absorb_tail(self, req: Req, tokens: int, chunk: Optional[int]) -> bool:
+        if (
+            self.can_run_list
+            or chunk is None
+            or self.is_hybrid_swa
+            or self.dllm_config is not None
+            or not 0 < chunk < tokens <= self.tail_absorb_limit
+        ):
+            return False
+        paged = self.ceil_paged_tokens(tokens)
+        slots = self._request_slot_reserve_for_req(req, extend_input_len=tokens)
+        output = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+        available = min(self.cur_rem_tokens, self.rem_total_tokens - output - 1)
+        if paged > self.rem_input_tokens or paged + self.page_size + slots > available:
+            return False
+
+        execution, p = get_exec(), get_parallel()
+        features, moe = execution.features, execution.moe
+        target = moe.moe_a2a_backend
+        backends = {target, get_spec().speculative_moe_a2a_backend or target}
+        if backends - {"none", "deepep", "megamoe"} or (
+            "deepep" in backends and moe.deepep_mode == "low_latency"
+        ):
+            return False
+        if features.enable_return_indexer_topk or features.enable_return_routed_experts:
+            return False
+        padded = _ceil_div(tokens, p.attn_tp_size) * p.attn_tp_size
+        align = get_cp_padding_align_size()
+        # With a single request, the CP padding alignment is also the minimum
+        # length for interleave or zigzag to shard this batch.
+        cp = (
+            p.attn_cp_size
+            if enable_cp_v2() and get_cp_strategy() and tokens >= align
+            else 1
+        )
+        rank_tokens = _ceil_div(padded, cp * align) * align
+        return rank_tokens * cp <= self.tail_absorb_limit and (
+            "megamoe" not in backends
+            or rank_tokens
+            <= envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+        )
+
     def add_chunked_req(self, req: Req):
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens()
@@ -1060,6 +1109,11 @@ class PrefillAdder:
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - len(
             req.prefix_indices
         )
+        absorb = self._can_absorb_tail(
+            req, cand_extend_input_len, self.rem_chunk_tokens
+        )
+        if absorb:
+            _rem_tokens = cand_extend_input_len
         truncated = cand_extend_input_len > _rem_tokens
         new_len = min(cand_extend_input_len, _rem_tokens)
         reserve = self._request_slot_reserve_for_req(req, extend_input_len=new_len)
@@ -1067,6 +1121,7 @@ class PrefillAdder:
             self.cur_rem_tokens, self.rem_total_tokens
         ):
             return req
+        self.tail_absorbed = absorb
         req.set_extend_range(len(req.prefix_indices), len(req.prefix_indices) + new_len)
         self.can_run_list.append(req)
         self._update_prefill_budget(
@@ -1104,7 +1159,7 @@ class PrefillAdder:
             else:
                 self.tree_cache.dec_lock_ref(last_node)
 
-    def add_one_req_ignore_eos(self, req: Req):
+    def add_one_req_ignore_eos(self, req: Req, has_chunked_req: bool = False):
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - len(
             req.prefix_indices
         )
@@ -1184,6 +1239,10 @@ class PrefillAdder:
         ):
             return AddReqResult.OTHER
 
+        if not has_chunked_req and self._can_absorb_tail(
+            req, cand_extend_input_len, self.rem_chunk_tokens
+        ):
+            self.rem_chunk_tokens = self.ceil_paged_tokens(cand_extend_input_len)
         if self.dllm_config is not None:
             if self.rem_dllm_tokens <= 0:
                 return AddReqResult.OTHER
@@ -1219,11 +1278,11 @@ class PrefillAdder:
                 ),
             )
         else:
-            if self.rem_chunk_tokens <= 0:
-                return AddReqResult.OTHER
-
-            # Chunked prefill
             trunc_len = self.rem_chunk_tokens
+            if trunc_len <= 0 or (
+                self.can_run_list and trunc_len < self.min_split_tokens
+            ):
+                return AddReqResult.OTHER
 
             if (tile_stop := self._check_prefill_tile_budget(trunc_len)) is not None:
                 return tile_stop
@@ -1260,7 +1319,7 @@ class PrefillAdder:
             return AddReqResult.OTHER
 
         if req.sampling_params.ignore_eos and getattr(self.tree_cache, "disable", True):
-            return self.add_one_req_ignore_eos(req)
+            return self.add_one_req_ignore_eos(req, has_chunked_req)
 
         # Reserve page_size for page-alignment overhead: the paged allocator may
         # consume one extra page per request (see alloc_extend), which
@@ -1375,9 +1434,12 @@ class PrefillAdder:
                 if req.external_cache_hit_length is None:
                     req.cache_protected_len = prefix_len
 
-            input_tokens = self.ceil_paged_tokens(
-                len(req.full_untruncated_fill_ids) - len(req.prefix_indices)
-            )
+            remaining = len(req.full_untruncated_fill_ids) - len(req.prefix_indices)
+            input_tokens = self.ceil_paged_tokens(remaining)
+            if not has_chunked_req and self._can_absorb_tail(
+                req, remaining, chunk_tokens_limit
+            ):
+                self.rem_chunk_tokens = chunk_tokens_limit = input_tokens
 
             if (
                 self.rem_chunk_tokens is None
@@ -1454,7 +1516,9 @@ class PrefillAdder:
                 now_input_len = now_input_len // self.page_size * self.page_size
                 trunc_len = now_input_len - len(req.prefix_indices)
 
-                if trunc_len <= 0:
+                if trunc_len <= 0 or (
+                    self.can_run_list and trunc_len < self.min_split_tokens
+                ):
                     return AddReqResult.OTHER
 
                 if (

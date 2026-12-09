@@ -49,6 +49,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
     get_spec,
+    prefill_tail_absorb_token_limit,
 )
 
 from sglang.srt.utils.common import suppress_noisy_warnings  # isort: skip
@@ -3526,6 +3527,23 @@ class Scheduler(
             dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
+            tail_absorb_limit=(
+                prefill_tail_absorb_token_limit(
+                    chunked_prefill_size or 0, self.max_prefill_tokens
+                )
+                if self.disaggregation_mode == DisaggregationMode.PREFILL
+                and self.ps.pp_size == self.ps.attn_dp_size == 1
+                and "GlmMoeDsaForCausalLM"
+                in (self.model_config.hf_config.architectures or ())
+                else 0
+            ),
+            min_split_tokens=(
+                0
+                if self.enable_priority_preemption
+                or self.enable_hierarchical_cache
+                or self.enable_unified_cache_external_linker
+                else envs.SGLANG_PREFILL_MIN_SPLIT_TOKENS.get()
+            ),
         )
 
         if self.chunked_req is not None:
@@ -3550,6 +3568,8 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
+            if adder.tail_absorbed:
+                break
             if self.enable_lora and not self._can_schedule_lora_req(req, running_loras):
                 continue
 
