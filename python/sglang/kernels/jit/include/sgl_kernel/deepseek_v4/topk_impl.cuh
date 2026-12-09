@@ -29,6 +29,7 @@
 #endif
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace sglang {
 
@@ -75,14 +76,28 @@ struct MaxSmem {
 // Order-preserving float -> integer key extraction
 // ---------------------------------------------------------------------------
 
+SGL_DEVICE float normalize_exact_zero(float x) {
+  return (__float_as_uint(x) & 0x7FFFFFFFu) == 0 ? 0.0f : x;
+}
+
+template <bool kExactLowIdx = false>
 SGL_DEVICE uint32_t extract_exact_bin(float x) {
+  if constexpr (kExactLowIdx) {
+    if ((__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
+    x = normalize_exact_zero(x);
+  }
   uint32_t bits = __float_as_uint(x);
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
-template <uint32_t kBits>
+template <uint32_t kBits, bool kExactLowIdx = false>
 SGL_DEVICE uint32_t extract_coarse_bin(float x) {
   static_assert(0 < kBits && kBits < 15);
+  if constexpr (kExactLowIdx) {
+    // Reserve the lowest bin for either sign of NaN in the exact path.
+    if ((__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
+    x = normalize_exact_zero(x);
+  }
   const auto hx = cast<fp16_t>(x);
   const uint16_t bits = *reinterpret_cast<const uint16_t*>(&hx);
   const uint16_t key = (bits & 0x8000) ? ~bits : bits | 0x8000;
@@ -143,21 +158,33 @@ SGL_DEVICE float coarse_bin_lower_bound(uint32_t bin) {
 SGL_DEVICE uint32_t warp_inclusive_sum(uint32_t lane_id, uint32_t val) {
 #pragma unroll
   for (uint32_t offset = 1; offset < 32; offset *= 2) {
+#ifdef USE_ROCM
+    uint32_t n = __shfl_up(val, offset, 32);
+#else
     uint32_t n = __shfl_up_sync(0xFFFFFFFF, val, offset);
+#endif
     if (lane_id >= offset) val += n;
   }
   return val;
 }
 
-SGL_DEVICE uint32_t warp_sum_bool(bool pred, uint32_t mask = 0xFFFFFFFF) {
+SGL_DEVICE uint32_t warp_sum_bool(bool pred, warp::mask_t mask = 0xFFFFFFFFu) {
+#ifdef USE_ROCM
+  // Each physical wave64 contains two independent logical warp32 groups.
+  const uint32_t shift = warpSize == 64 ? (threadIdx.x & 32u) : 0u;
+  const auto ballot = static_cast<uint64_t>(__ballot(pred));
+  return __popc(static_cast<uint32_t>(ballot >> shift) & static_cast<uint32_t>(mask));
+#else
   return __popc(__ballot_sync(mask, pred));
+#endif
 }
 
 struct alignas(8) TieValue {
   float value;
   uint32_t idx;
+  inline static constexpr uint32_t kInvalidIndex = 0xFFFFFFFFu;
   inline static constexpr TieValue invalid() {
-    return TieValue{-FLT_MAX, 0xFFFFFFFFu};
+    return TieValue{-FLT_MAX, kInvalidIndex};
   }
 };
 
@@ -229,6 +256,7 @@ struct TopKConfig {
   /// Resolve the threshold bin's ties exactly. `base` is the number of strictly
   /// "above" elements already emitted (final output starts at slot `base`);
   /// `topk` here is the number of remaining slots to fill (== global_topk - base).
+  template <bool kExactLowIdx = false>
   SGL_DEVICE static void handle_tie(  //
       const TieValue* tie_buffer,
       const TopKProblem& problem,
@@ -237,6 +265,13 @@ struct TopKConfig {
       const uint32_t topk,
       TieHandleSmem* smem) {
     constexpr auto is_greater = [](const TieValue& a, const TieValue& b) {
+      if constexpr (kExactLowIdx) {
+        if (a.idx == TieValue::kInvalidIndex) return false;
+        if (b.idx == TieValue::kInvalidIndex) return true;
+        const auto a_key = extract_exact_bin<kExactLowIdx>(normalize_exact_zero(a.value));
+        const auto b_key = extract_exact_bin<kExactLowIdx>(normalize_exact_zero(b.value));
+        return a_key > b_key || (a_key == b_key && a.idx < b.idx);
+      }
       return (a.value > b.value) || (a.value == b.value && a.idx < b.idx);
     };
     const auto tx = threadIdx.x;
@@ -254,7 +289,7 @@ struct TopKConfig {
     } else if (num_ties <= kWarpSize) {
       if (lane_id >= num_ties || warp_id >= num_ties) return;  // some threads are idle
       /// NOTE: use long long to avoid mask overflow when num_tie == 32
-      const uint32_t mask = (1ull << num_ties) - 1u;
+      const auto mask = static_cast<warp::mask_t>((1ull << num_ties) - 1u);
       const auto tie = tie_buffer[lane_id];
       const auto target = tie_buffer[warp_id];
       const auto rank = warp_sum_bool(is_greater(tie, target), mask);
@@ -268,7 +303,7 @@ struct TopKConfig {
       const auto tie_0 = tie_buffer[lane_id];
       const auto tie_1 = lane_id_1 < num_ties ? tie_buffer[lane_id_1] : invalid;
       const auto target_0 = tie_buffer[warp_id_0];
-      const auto target_1 = tie_buffer[warp_id_1];
+      const auto target_1 = !kExactLowIdx || warp_id_1 < num_ties ? tie_buffer[warp_id_1] : invalid;
       if (true) {  // NOTE: warp_id_0 <= kNumWarps < num_ties
         const auto rank_0 = warp_sum_bool(is_greater(tie_0, target_0));
         const auto rank_1 = warp_sum_bool(is_greater(tie_1, target_0));
@@ -293,8 +328,8 @@ struct TopKConfig {
       const TieValue target[] = {
           tie_buffer[warp_id + 0 * kWarpSize],
           tie_buffer[warp_id + 1 * kWarpSize],
-          tie_buffer[warp_id + 2 * kWarpSize],
-          tie_buffer[warp_id + 3 * kWarpSize],
+          !kExactLowIdx || warp_id + 2 * kWarpSize < num_ties ? tie_buffer[warp_id + 2 * kWarpSize] : invalid,
+          !kExactLowIdx || warp_id + 3 * kWarpSize < num_ties ? tie_buffer[warp_id + 3 * kWarpSize] : invalid,
       };
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -308,18 +343,18 @@ struct TopKConfig {
       }
     } else if (num_ties <= kBlockSize) {
       // Common case: one candidate per thread.
-      radix_tie_select<1>(tie_buffer, problem, base, num_ties, topk, smem);
+      radix_tie_select<1, kExactLowIdx>(tie_buffer, problem, base, num_ties, topk, smem);
     } else {
       // Rare overflow case (kBlockSize < num_ties <= kMaxNumTie), kept out of
       // the common path so it alone pays the multi-item register cost.
-      radix_tie_select<kTieItems>(tie_buffer, problem, base, num_ties, topk, smem);
+      radix_tie_select<kTieItems, kExactLowIdx>(tie_buffer, problem, base, num_ties, topk, smem);
     }
   }
 
   /// Exact radix select over the tie candidates: each thread owns kItems
   /// strided elements (inactive beyond num_ties). Requires
   /// num_ties <= kItems * kBlockSize.
-  template <uint32_t kItems>
+  template <uint32_t kItems, bool kExactLowIdx>
   SGL_DEVICE static void radix_tie_select(  //
       const TieValue* tie_buffer,
       const TopKProblem& problem,
@@ -331,8 +366,10 @@ struct TopKConfig {
     const auto lane_id = tx % kWarpSize;
     const auto warp_id = tx / kWarpSize;
 
+    using Key = std::conditional_t<kExactLowIdx, uint64_t, uint32_t>;
+    constexpr int kRounds = sizeof(Key);
     bool active[kItems];
-    uint32_t key[kItems];
+    Key key[kItems];
     uint32_t idx[kItems];
     uint32_t write_pos[kItems];
 #pragma unroll
@@ -340,7 +377,12 @@ struct TopKConfig {
       const auto t = tx + i * kBlockSize;
       active[i] = t < num_ties;
       const auto tie = active[i] ? tie_buffer[t] : TieValue::invalid();
-      key[i] = extract_exact_bin(tie.value);
+      if constexpr (kExactLowIdx) {
+        const auto score_key = extract_exact_bin<kExactLowIdx>(normalize_exact_zero(tie.value));
+        key[i] = (static_cast<uint64_t>(score_key) << 32) | (UINT32_MAX - tie.idx);
+      } else {
+        key[i] = extract_exact_bin(tie.value);
+      }
       idx[i] = tie.idx;
       write_pos[i] = topk;
     }
@@ -351,8 +393,9 @@ struct TopKConfig {
     uint32_t total_active = num_ties;
 
 #pragma unroll
-    for (int round = 0; round < 4; round++) {
-      const uint32_t shift = 24 - round * 8;
+    for (int round = 0; round < kRounds; round++) {
+      const bool last_round = round == kRounds - 1;
+      const uint32_t shift = (kRounds - 1 - round) * 8;
       const auto hist_idx = round % 2;
       const auto histogram = smem->histogram[hist_idx];
 
@@ -360,7 +403,7 @@ struct TopKConfig {
       for (uint32_t i = 0; i < kItems; ++i) {
         if (active[i]) atomicAdd(&histogram[(key[i] >> shift) & 0xFFu], 1);
       }
-      if (round < 3 && tx < kRadixSize) {
+      if (!last_round && tx < kRadixSize) {
         smem->histogram[hist_idx ^ 1][tx] = 0;
       }
       __syncthreads();
@@ -385,7 +428,7 @@ struct TopKConfig {
       __syncthreads();
 
       const auto [threshold_bin, above_count, equal_count, __] = smem->match;
-      if (round < 3) total_active = equal_count;
+      if (!last_round) total_active = equal_count;
       topk_remain -= above_count;
 
       // 4. Scatter
@@ -398,13 +441,13 @@ struct TopKConfig {
           active[i] = false;
         } else if (bin < threshold_bin) {
           active[i] = false;
-        } else if (round == 3) {
+        } else if (last_round) {
           write_pos[i] = topk - topk_remain + atomicAdd(&smem->counter_final, 1);
         }
-        // my_bin == thr && round < 3: stay active for next round
+        // Stay active for the next round when the bin matches the threshold.
       }
 
-      if (round == 3 || topk_remain == 0) break;
+      if (last_round || topk_remain == 0) break;
     }
 
 #pragma unroll
@@ -512,6 +555,24 @@ struct TopKRadixBase : TopKConfig {
     }
     __syncthreads();
   }
+
+  template <bool kExactLowIdx>
+  SGL_DEVICE static void finish_candidates(const TopKProblem& problem, Smem* smem) {
+    const auto topk = problem.topk;
+    const auto above_count = smem->count_gt;
+    const auto equal_count = smem->count_eq;
+    if constexpr (kExactLowIdx) {
+      if (equal_count > kMaxNumTie || above_count > topk || above_count + equal_count < topk) {
+        // The wrapper replaces the entire row with the LightOp result.
+        if (threadIdx.x == 0) problem.out[0] = -2;
+        return;
+      }
+      if (above_count == topk) return;
+    }
+    const auto remain_topk = above_count < topk ? topk - above_count : 0;
+    const auto tie_count = min(equal_count, kMaxNumTie);
+    handle_tie<kExactLowIdx>(smem->tie.values, problem, above_count, tie_count, remain_topk, &smem->tie.handle);
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -527,8 +588,8 @@ struct TopKRegister : TopKRadixBase<12> {
   static constexpr uint32_t kMaxSeqLen = kBlockSize * kVecSize * kLocalVecs;
   using Smem = typename TopKRadixBase<12>::Smem;
 
-  template <bool kUsePDL>
-  SGL_DEVICE static void forward(const TopKProblem problem, void* _smem) {
+  template <bool kUsePDL, bool kExactLowIdx = false>
+  SGL_DEVICE static void forward(const TopKProblem problem, void* _smem, uint32_t left_skip = 0) {
     const auto tx = threadIdx.x;
     const auto smem = static_cast<Smem*>(_smem);
 
@@ -555,6 +616,12 @@ struct TopKRegister : TopKRadixBase<12> {
     const uint32_t tail = problem.seq_len - tail_start;
 
     // Phase 1: load full vectors + build histogram
+    const auto count_bin = [&](float val, uint32_t idx) {
+      if constexpr (kExactLowIdx) {
+        if (idx < left_skip) return;
+      }
+      atomicAdd(&smem->histogram[extract_coarse_bin<kHistBits, kExactLowIdx>(val)], 1);
+    };
     vec_t local_vecs[kLocalVecs];
 #pragma unroll
     for (uint32_t i = 0; i < kLocalVecs; ++i) {
@@ -568,28 +635,33 @@ struct TopKRegister : TopKRadixBase<12> {
       if (vi >= num_full) break;
 #pragma unroll
       for (uint32_t j = 0; j < kVecSize; ++j)
-        atomicAdd(&smem->histogram[extract_coarse_bin<kHistBits>(local_vecs[i][j])], 1);
+        count_bin(local_vecs[i][j], vi * kVecSize + j);
     }
     if (tx >= kBlockSize - tail) {
       const uint32_t idx = tail_start + tx - (kBlockSize - tail);
-      atomicAdd(&smem->histogram[extract_coarse_bin<kHistBits>(problem.in[idx])], 1);
+      count_bin(problem.in[idx], idx);
     }
     __syncthreads();
 
     // Phase 2: Find the threshold bin
-    find_threshold(problem.topk, problem.seq_len, smem);
+    find_threshold(problem.topk, problem.seq_len - (kExactLowIdx ? left_skip : 0), smem);
 
-    // Phase 3: collect by two fp32 boundaries (raw indices; transform applied later)
+    // Phase 3: collect raw indices. Exact mode reuses the histogram bins so
+    // rounding at a bin boundary and the signed zeroes agree across both passes.
     const auto topk = problem.topk;
     const auto threshold_bin = smem->threshold_bin;
     const auto v_hi = coarse_bin_lower_bound<kHistBits>(threshold_bin + 1);
     const auto v_lo = coarse_bin_lower_bound<kHistBits>(threshold_bin);
     const auto collect = [&](float val, uint32_t idx) {
-      if (val >= v_hi) {
+      if constexpr (kExactLowIdx) {
+        if (idx < left_skip) return;
+      }
+      const auto bin = kExactLowIdx ? extract_coarse_bin<kHistBits, true>(val) : 0;
+      if (kExactLowIdx ? bin > threshold_bin : val >= v_hi) {
         const auto pos = atomicAdd(&smem->count_gt, 1);
         if (pos < topk) [[likely]]
           problem.emit(pos, idx);
-      } else if (val >= v_lo) {
+      } else if (kExactLowIdx ? bin == threshold_bin : val >= v_lo) {
         const auto count_eq = atomicAdd(&smem->count_eq, 1);
         if (count_eq < kMaxNumTie) [[likely]]
           smem->tie.values[count_eq] = {val, idx};
@@ -611,11 +683,7 @@ struct TopKRegister : TopKRadixBase<12> {
 
     // Phase 4: Handle ties.
     __syncthreads();
-    const auto above_count = smem->count_gt;
-    const auto equal_count = smem->count_eq;
-    const auto remain_topk = above_count < topk ? topk - above_count : 0;
-    const auto tie_count = min(equal_count, kMaxNumTie);
-    handle_tie(smem->tie.values, problem, above_count, tie_count, remain_topk, &smem->tie.handle);
+    finish_candidates<kExactLowIdx>(problem, smem);
   }
 };
 
@@ -627,8 +695,8 @@ struct TopKStreaming : TopKRegister<2> {
  public:
   static constexpr uint32_t kMaxSeqLen = std::numeric_limits<uint32_t>::max();
 
-  template <bool kUsePDL>
-  SGL_DEVICE static void forward(const TopKProblem problem, void* _smem) {
+  template <bool kUsePDL, bool kExactLowIdx = false>
+  SGL_DEVICE static void forward(const TopKProblem problem, void* _smem, uint32_t left_skip = 0) {
     const auto tx = threadIdx.x;
     const auto smem = static_cast<Smem*>(_smem);
 
@@ -645,31 +713,35 @@ struct TopKStreaming : TopKRegister<2> {
     PDLWaitPrimary<kUsePDL>();
 
     // Phase 1: Load and build histogram
-    for_each_input(problem.in, problem.seq_len, [&](float val, uint32_t) {
-      const auto bin = extract_coarse_bin<kHistBits>(val);
+    for_each_input(problem.in, problem.seq_len, [&](float val, uint32_t idx) {
+      if constexpr (kExactLowIdx) {
+        if (idx < left_skip) return;
+      }
+      const auto bin = extract_coarse_bin<kHistBits, kExactLowIdx>(val);
       atomicAdd(&smem->histogram[bin], 1);
     });
     __syncthreads();
 
     // Phase 2: Find the threshold bin
-    find_threshold(problem.topk, problem.seq_len, smem);
+    find_threshold(problem.topk, problem.seq_len - (kExactLowIdx ? left_skip : 0), smem);
 
-    // Phase 3: Collect candidates and sort. Classify by two fp32 boundaries derived
-    // from the threshold bin instead of recomputing the fp16 bin per element: an
-    // element is "above" iff val >= v_hi (bin > threshold) and a "tie" iff
-    // v_lo <= val < v_hi (bin == threshold). This drops the F2F + bit-twiddle from
-    // the second full pass over the input.
+    // Phase 3: Collect candidates. The native path uses fp32 boundaries for
+    // the second read; exact mode reuses the same bins as the histogram.
     const auto threshold_bin = smem->threshold_bin;
     const float v_hi = coarse_bin_lower_bound<kHistBits>(threshold_bin + 1);
     const float v_lo = coarse_bin_lower_bound<kHistBits>(threshold_bin);
     const auto topk = problem.topk;
     for_each_input(problem.in, problem.seq_len, [&](float val, uint32_t idx) {
-      if (val >= v_hi) {
+      if constexpr (kExactLowIdx) {
+        if (idx < left_skip) return;
+      }
+      const auto bin = kExactLowIdx ? extract_coarse_bin<kHistBits, true>(val) : 0;
+      if (kExactLowIdx ? bin > threshold_bin : val >= v_hi) {
         const auto pos = atomicAdd(&smem->count_gt, 1);
         if (pos < topk) [[likely]] {
           problem.emit(pos, idx);
         }
-      } else if (val >= v_lo) {
+      } else if (kExactLowIdx ? bin == threshold_bin : val >= v_lo) {
         const auto count_eq = atomicAdd(&smem->count_eq, 1);
         if (count_eq < kMaxNumTie) [[likely]] {
           smem->tie.values[count_eq] = {val, idx};
@@ -683,11 +755,7 @@ struct TopKStreaming : TopKRegister<2> {
     // "above" and "tie" sets. above_count is < topk by the threshold-bin invariant,
     // so the count_gt guard above effectively never triggers.
     __syncthreads();
-    const auto above_count = smem->count_gt;
-    const auto equal_count = smem->count_eq;
-    const auto remain_topk = above_count < topk ? topk - above_count : 0;
-    const auto tie_count = min(equal_count, kMaxNumTie);
-    handle_tie(smem->tie.values, problem, above_count, tie_count, remain_topk, &smem->tie.handle);
+    finish_candidates<kExactLowIdx>(problem, smem);
   }
 };
 

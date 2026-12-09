@@ -121,6 +121,7 @@ struct TopKRaggedParams {
   int32_t* __restrict__ topk_indices;
   int64_t score_stride;
   uint32_t topk;
+  uint32_t score_width;
 };
 
 #ifndef USE_ROCM
@@ -194,9 +195,9 @@ SGL_DEVICE void problem_transform(TopKProblem& problem, int32_t* output_ptr) {
  *
  * The window start is an arbitrary token offset, so the 16-byte vectorized load
  * needs the row pointer rounded down to a 4-float boundary. The <= 3 elements
- * that pulls in are columns of a preceding request -- real finite scores that
- * would otherwise win the selection -- so they are masked in place first. That
- * write races with nothing and needs no barrier of its own:
+ * that pulls in are columns of a preceding request and must be excluded.
+ * HCU exact mode filters them in both passes. The native path masks them in
+ * place first. That write races with nothing and needs no barrier of its own:
  *   - one block owns the row, and a column of row `b` is read by no other row;
  *   - the score buffer is dead once the top-k has run;
  *   - every forward() below opens with its smem init and a `__syncthreads()`
@@ -207,7 +208,7 @@ SGL_DEVICE void problem_transform(TopKProblem& problem, int32_t* output_ptr) {
  *     reordering.
  * It must however land after the PDL wait, or the indexer overwrites it.
  */
-template <bool kPDL>
+template <bool kPDL, bool kExactLowIdx>
 TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams params) {
   device::enable_smem_spilling();
   constexpr uint32_t kVecSize = impl::TopKStreaming::kVecSize;
@@ -219,6 +220,19 @@ TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams par
   const auto topk = params.topk;
   const auto out = params.topk_indices + bx * static_cast<int64_t>(topk);
 
+  if constexpr (kExactLowIdx) {
+    static_assert(!kPDL);
+    // Negative starts and lengths wrap above the host-validated int32 width.
+    constexpr auto kMaxIndex = std::numeric_limits<int32_t>::max();
+    if (row_start > params.score_width || seq_len > params.score_width - row_start || offset < 0 ||
+        (seq_len != 0 && seq_len - 1 > static_cast<uint32_t>(kMaxIndex - offset))) {
+      if (threadIdx.x == 0) {
+        __builtin_trap();
+      }
+      return;
+    }
+  }
+
   if (seq_len <= topk) {
     device::PDLWaitPrimary<kPDL>();
     for_each_item(topk, [&](uint32_t tx, uint32_t) {
@@ -229,7 +243,7 @@ TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams par
 
   const auto rem = row_start % kVecSize;
   const auto score = params.scores + bx * params.score_stride;
-  if (rem != 0) {
+  if (!kExactLowIdx && rem != 0) {
     // The mask has to land after the indexer has retired
     // Otherwise it may be accidentally overwritten by DG upstream
     device::PDLWaitPrimary<kPDL>();
@@ -250,11 +264,11 @@ TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams par
   };
   __shared__ impl::MaxSmem<Register2::Smem, Register4::Smem, Streaming::Smem> smem;
   if (problem.seq_len <= Register2::kMaxSeqLen) {
-    Register2::forward<kPDL>(problem, &smem);
+    Register2::forward<kPDL, kExactLowIdx>(problem, &smem, rem);
   } else if (problem.seq_len <= Register4::kMaxSeqLen) {
-    Register4::forward<kPDL>(problem, &smem);
+    Register4::forward<kPDL, kExactLowIdx>(problem, &smem, rem);
   } else {
-    Streaming::forward<kPDL>(problem, &smem);
+    Streaming::forward<kPDL, kExactLowIdx>(problem, &smem, rem);
   }
   // PDL trigger secondary at the end the block typically has no use, so ignore it
 }
@@ -594,7 +608,7 @@ struct TopKKernel {
         }
       } else
 #endif
-      if (max_seq_len <= kReg2MaxSeqLen) {
+          if (max_seq_len <= kReg2MaxSeqLen) {
         LaunchKernel(batch_size, kBlockSize, device)
             .config({.use_pdl = kUsePDL})
             .launch(topk_main_kernel<kUsePDL, /*kLevel=*/0, kMode>, params);
@@ -624,6 +638,28 @@ struct TopKKernel {
    * is what rebases them onto the flattened KV.
    */
   static void transform_ragged(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView seq_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
+      const tvm::ffi::TensorView out_offsets,
+      const tvm::ffi::TensorView topk_indices) {
+    transform_ragged_impl<false>(scores, seq_lens, row_starts, out_offsets, topk_indices);
+  }
+
+#ifdef USE_ROCM
+  static void transform_ragged_hcu(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView seq_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
+      const tvm::ffi::TensorView out_offsets,
+      const tvm::ffi::TensorView topk_indices) {
+    transform_ragged_impl<true>(scores, seq_lens, row_starts, out_offsets, topk_indices);
+  }
+#endif
+
+ private:
+  template <bool kExactLowIdx>
+  static void transform_ragged_impl(
       const tvm::ffi::TensorView scores,
       const tvm::ffi::TensorView seq_lens,
       const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
@@ -666,6 +702,25 @@ struct TopKKernel {
     RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
     const auto topk = static_cast<uint32_t>(K.unwrap());
     RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
+    uint32_t score_width = 0;
+    if constexpr (kExactLowIdx) {
+      constexpr auto kMaxIndex = std::numeric_limits<int32_t>::max();
+      const auto batch_size = B.unwrap();
+      const auto width = L.unwrap();
+      const auto stride = S.unwrap();
+      RuntimeCheck(K.unwrap() == kMaxTopK, "HCU exact ragged topk requires topk == 2048");
+      RuntimeCheck(batch_size >= 0 && batch_size <= kMaxIndex, "HCU exact ragged topk batch size is out of range");
+      RuntimeCheck(width >= 4096 && width <= kMaxIndex, "HCU exact ragged topk score width is out of range");
+      RuntimeCheck(stride >= width, "HCU exact ragged topk requires non-overlapping score rows");
+      RuntimeCheck(
+          reinterpret_cast<uintptr_t>(scores.data_ptr()) % 16 == 0, "HCU exact ragged topk requires 16-byte alignment");
+      constexpr int64_t kMaxScoreElements = std::numeric_limits<int64_t>::max() / sizeof(float);
+      RuntimeCheck(
+          batch_size <= 1 || stride <= (kMaxScoreElements - width) / (batch_size - 1),
+          "HCU exact ragged topk score strides overflow");
+      if (batch_size == 0) return;
+      score_width = static_cast<uint32_t>(width);
+    }
 
 #ifdef USE_ROCM
     constexpr bool kUsePDL = false;
@@ -680,10 +735,11 @@ struct TopKKernel {
         .topk_indices = static_cast<int32_t*>(topk_indices.data_ptr()),
         .score_stride = S.unwrap(),
         .topk = topk,
+        .score_width = score_width,
     };
     LaunchKernel(static_cast<uint32_t>(B.unwrap()), kBlockSize, device_.unwrap())
         .config({.use_pdl = kUsePDL})
-        .launch(topk_ragged_kernel<kUsePDL>, params);
+        .launch(topk_ragged_kernel<kUsePDL, kExactLowIdx>, params);
   }
 };
 

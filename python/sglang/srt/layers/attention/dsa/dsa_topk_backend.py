@@ -6,7 +6,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_hip, is_hcu
+from sglang.srt.utils import is_hcu, is_hip
 
 _is_hip = is_hip()
 _is_hcu = is_hcu()
@@ -47,6 +47,9 @@ class DSATopKBackend(Enum):
             and envs.SGLANG_OPT_USE_TOPK_V2.get()
             and (not _is_hip or _is_hcu)
         )
+
+    def should_use_paged_topk_v2(self) -> bool:
+        return not _is_hcu and self.should_use_topk_v2()
 
     def topk_func(
         self,
@@ -114,7 +117,7 @@ class DSATopKBackend(Enum):
         # matches we commit to v2 and never silently fall back to the legacy
         # page_size=1 path from here.
         if (
-            self.should_use_topk_v2()
+            self.should_use_paged_topk_v2()
             and topk_transform_method == TopkTransformMethod.PAGED
             and row_starts is None
             and batch_idx_list is None
@@ -138,11 +141,25 @@ class DSATopKBackend(Enum):
             and topk_indices_offset is not None
             and batch_idx_list is None
             and 0 < topk <= 2048
-            and lengths.shape[0] == logits.shape[0] == topk_indices_offset.shape[0]
         ):
-            return _topk_transform_v2_ragged(
-                logits, lengths, topk, topk_indices_offset, row_starts
-            )
+            if _is_hcu:
+                if _hcu_ragged_topk_v2_supported(
+                    logits, lengths, topk, topk_indices_offset, row_starts
+                ):
+                    from sglang.kernels.ops.attention.dsv4.topk import (
+                        topk_transform_ragged_hcu,
+                    )
+
+                    return topk_transform_ragged_hcu(
+                        logits,
+                        lengths,
+                        out_offsets=topk_indices_offset,
+                        row_starts=row_starts,
+                    )
+            elif lengths.shape[0] == logits.shape[0] == topk_indices_offset.shape[0]:
+                return _topk_transform_v2_ragged(
+                    logits, lengths, topk, topk_indices_offset, row_starts
+                )
 
         # The legacy transforms below read attn_metadata.page_table_1 (page_size=1),
         # which is always present here: the fold only drops it for the decode case
@@ -181,6 +198,8 @@ class DSATopKBackend(Enum):
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
                     )
+                if _is_hcu and topk == 2048 and row_starts is None:
+                    row_starts = torch.zeros_like(lengths)
                 return fast_topk_transform_ragged_fused(
                     score=logits,
                     lengths=lengths,
@@ -339,6 +358,39 @@ def _topk_transform_v2_paged(
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
     topk_transform_512_v2(logits, lengths, page_table, out, page_size, plan)
     return out
+
+
+def _hcu_ragged_topk_v2_supported(
+    score: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    out_offsets: torch.Tensor,
+    row_starts: Optional[torch.Tensor],
+) -> bool:
+    max_index = torch.iinfo(torch.int32).max
+    if not (
+        topk == 2048
+        and score.is_cuda
+        and score.dtype == torch.float32
+        and score.dim() == 2
+        and score.shape[0] <= max_index
+        and 4096 <= score.shape[1] <= max_index
+        and score.stride(1) == 1
+        and score.stride(0) >= score.shape[1]
+        and score.stride(0) % 4 == 0
+        and score.data_ptr() % 16 == 0
+    ):
+        return False
+
+    arch = getattr(torch.cuda.get_device_properties(score.device), "gcnArchName", "")
+    return arch.split(":", 1)[0] == "gfx938" and all(
+        tensor.device == score.device
+        and tensor.shape == (score.shape[0],)
+        and tensor.dtype == torch.int32
+        and tensor.is_contiguous()
+        for tensor in (lengths, out_offsets, row_starts)
+        if tensor is not None
+    )
 
 
 def _topk_transform_v2_ragged(
