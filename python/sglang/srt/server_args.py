@@ -7501,12 +7501,19 @@ class ServerArgs:
     def max_prefill_buffer_tokens(self) -> int:
         """Prefill-buffer ceiling: chunked_prefill_size, except PP dynamic
         chunking can grow chunks toward max_prefill_tokens and probe at 1.25x."""
+        from sglang.srt.runtime_context import prefill_tail_absorb_token_limit
+
         chunked = (
             self.chunked_prefill_size
             if self.chunked_prefill_size and self.chunked_prefill_size > 0
             else 0
         )
         tokens = chunked
+        if self.disaggregation_mode == "prefill":
+            tokens = max(
+                tokens,
+                prefill_tail_absorb_token_limit(chunked, self.max_prefill_tokens),
+            )
         if self.enable_dynamic_chunking and self.pp_size > 1 and chunked:
             tokens = max(
                 tokens, self.max_prefill_tokens or 0, math.ceil(chunked * 1.25)
