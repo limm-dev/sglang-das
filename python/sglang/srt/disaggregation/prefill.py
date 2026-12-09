@@ -1793,16 +1793,28 @@ class SchedulerDisaggregationPrefillMixin:
                 maybe_cache_unfinished_req(req, self.tree_cache)
                 self.disagg_prefill_inflight_queue.append(req)
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
-                    req.output_topk_p = draft_input.topk_p[i]
-                    req.output_topk_index = draft_input.topk_index[i]
-                    req.hidden_states_tensor = (
-                        draft_input.hidden_states[i].cpu().clone()
-                    )
-                    dsa_topk_indices = batch.spec_info.dsa_topk_indices
-                    if dsa_topk_indices is not None:
-                        req.output_dsa_topk_indices = dsa_topk_indices[i].cpu().clone()
+                    cpu_rows = result.prefill_draft_cpu_rows or {}
+                    if i in cpu_rows:
+                        cpu_draft = result.prefill_draft_input_cpu
+                        row = cpu_rows[i]
+                        req.output_topk_p = cpu_draft.topk_p[row]
+                        req.output_topk_index = cpu_draft.topk_index[row]
+                        req.hidden_states_tensor = cpu_draft.hidden_states[row]
+                        req.output_dsa_topk_indices = (
+                            cpu_draft.dsa_topk_indices[row]
+                            if cpu_draft.dsa_topk_indices is not None
+                            else None
+                        )
                     else:
-                        req.output_dsa_topk_indices = None
+                        req.output_topk_p = draft_input.topk_p[i]
+                        req.output_topk_index = draft_input.topk_index[i]
+                        req.hidden_states_tensor = (
+                            draft_input.hidden_states[i].cpu().clone()
+                        )
+                        seed = draft_input.dsa_topk_indices
+                        req.output_dsa_topk_indices = (
+                            seed[i].cpu().clone() if seed is not None else None
+                        )
                 else:
                     req.hidden_states_tensor = None
                     req.output_dsa_topk_indices = None
@@ -2545,7 +2557,6 @@ class SchedulerDisaggregationPrefillMixin:
                     {
                         StateType.MAMBA: _mamba_payload,
                         StateType.SWA: _swa_payload,
-                        StateType.DSA: _full_kv_pages_payload,
                         StateType.MINIMAX_INDEX_K: _full_kv_pages_payload,
                         StateType.SWA_RING: _swa_ring_payload,
                         StateType.C128_STATE: _c128_state_payload,
@@ -2553,6 +2564,14 @@ class SchedulerDisaggregationPrefillMixin:
                         StateType.BLOCK_SCALE_SWA: _swa_payload,
                     }
                 )
+                can_omit_dsa = getattr(
+                    req.disagg_kv_sender, "can_omit_final_dsa_state", None
+                )
+                if StateType.DSA in state_types and not (
+                    can_omit_dsa is not None
+                    and can_omit_dsa(start_idx, seq_len, transfer_input_len)
+                ):
+                    payloads[StateType.DSA] = _full_kv_pages_payload
             if (
                 last_chunk
                 and _is_npu
