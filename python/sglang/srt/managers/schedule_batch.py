@@ -2056,6 +2056,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     chunked_req: Optional[Req] = None
     chunked_req_next_prompt_token: Optional[int] = None
     contains_last_prefill_chunk: bool = True
+    # Snapshot prompt boundaries before overlap can advance a Req's extend range.
+    draft_prefill_complete: Optional[tuple[bool, ...]] = None
+    draft_prefill_next_prompt_tokens: Optional[tuple[Optional[int], ...]] = None
+    skip_extend_logits_and_sample: bool = False
 
     # For DP attention
     inner_idle_batch: Optional[ScheduleBatch] = None
@@ -2407,6 +2411,39 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         orig_seq_lens = [max(r.extend_range.end, len(r.origin_input_ids)) for r in reqs]
         prefix_lens = [len(r.prefix_indices) for r in reqs]
         extend_lens = [r.extend_range.length for r in reqs]
+        self.draft_prefill_complete = None
+        self.draft_prefill_next_prompt_tokens = None
+        self.skip_extend_logits_and_sample = False
+        if (
+            envs.SGLANG_PREFILL_SKIP_INTERMEDIATE_LM_HEAD.get()
+            and self.forward_mode == ForwardMode.EXTEND
+            and self.spec_algorithm.is_eagle()
+            and not self.spec_algorithm.is_frozen_kv_mtp()
+            and not self.is_prefill_only
+            and reqs
+            and all(
+                not r.return_logprob
+                and not r.return_sampling_mask
+                and r.custom_logit_processor is None
+                and r.sampling_params.top_k <= 1
+                for r in reqs
+            )
+        ):
+            fill_ids = [r.full_untruncated_fill_ids for r in reqs]
+            self.draft_prefill_complete = tuple(
+                end >= len(ids) for ids, end in zip(fill_ids, seq_lens, strict=True)
+            )
+            self.draft_prefill_next_prompt_tokens = tuple(
+                (
+                    int(ids[end])
+                    if end < len(ids) and 0 <= ids[end] < self.model_config.vocab_size
+                    else None
+                )
+                for ids, end in zip(fill_ids, seq_lens, strict=True)
+            )
+            self.skip_extend_logits_and_sample = all(
+                token is not None for token in self.draft_prefill_next_prompt_tokens
+            )
         extend_logprob_start_lens = [
             compute_extend_logprob_start_len(
                 logprob_start_len=r.logprob_start_len,
@@ -3173,6 +3210,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         chunked_req_to_exclude: Optional[Union[Req, List[Req]]] = None,
         keep_indices: Optional[List[int]] = None,
     ):
+        self.draft_prefill_complete = None
+        self.draft_prefill_next_prompt_tokens = None
+        self.skip_extend_logits_and_sample = False
         if keep_indices is None:
             if isinstance(chunked_req_to_exclude, Req):
                 chunked_req_to_exclude = [chunked_req_to_exclude]
@@ -3255,6 +3295,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             )
 
     def merge_batch(self, other: ScheduleBatch):
+        self.draft_prefill_complete = None
+        self.draft_prefill_next_prompt_tokens = None
+        self.skip_extend_logits_and_sample = False
         # Penalizer orchestrator must be merged before Batch.reqs is merged. This is because
         # orchestrator.merge() depends on Batch.reqs during preparation of each penalizers, so it
         # needs to be called with pre-merged Batch.reqs.

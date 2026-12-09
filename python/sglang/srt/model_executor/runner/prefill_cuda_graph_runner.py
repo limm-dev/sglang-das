@@ -51,6 +51,7 @@ from sglang.kernels.ops.kvcache.kv_indices import (
     create_chunked_prefix_cache_kv_indices,
 )
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import (
     PrefillCPBCGInput,
@@ -116,7 +117,6 @@ from sglang.srt.model_executor.runner_utils.buffers import (
     PrefillInputBuffers,
 )
 from sglang.srt.model_loader.utils import resolve_language_model
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
@@ -1145,6 +1145,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return int(seq_lens.max().item())
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        if (
+            forward_batch.skip_extend_logits_and_sample
+            and not self._uses_eager_prefill_tail()
+        ):
+            # A captured LM head cannot observe the live chunk boundary.
+            return False
+
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
@@ -1597,6 +1604,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 else False
             ),
             is_prefill_only=forward_batch.is_prefill_only,
+            skip_extend_logits_and_sample=forward_batch.skip_extend_logits_and_sample,
             extend_seq_lens=forward_batch.extend_seq_lens,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             extend_start_loc=forward_batch.extend_start_loc,

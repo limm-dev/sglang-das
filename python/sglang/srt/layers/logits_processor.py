@@ -227,6 +227,7 @@ class LogitsMetadata:
     # decode-only VP collectives are paired across active and idle ranks.
     spec_input_type: Optional[SpecInputType] = None
     prefill_last_rows_gathered: bool = False
+    skip_extend_logits_and_sample: bool = False
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -262,6 +263,7 @@ class LogitsMetadata:
 
         return cls(
             forward_mode=forward_batch.forward_mode,
+            skip_extend_logits_and_sample=forward_batch.skip_extend_logits_and_sample,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             next_token_logits_buffer=forward_batch.next_token_logits_buffer,
             extend_return_logprob=extend_return_logprob,
@@ -441,6 +443,15 @@ class LogitsProcessor(nn.Module):
             logits_metadata,
         )
         del hidden_states
+
+        if logits_metadata.skip_extend_logits_and_sample:
+            return LogitsProcessorOutput(
+                next_token_logits=pruned_states.new_empty(
+                    (0, self.vocab_size), dtype=torch.float32
+                ),
+                hidden_states=hidden_states_to_store,
+                mm_input_embeds=logits_metadata.mm_input_embeds,
+            )
 
         if not logits_metadata.extend_return_logprob:
             if (

@@ -646,6 +646,17 @@ class TpModelWorker(BaseTpWorker):
                 # Skip sampling; spec_v2 worker fires its own publish post-verify.
                 return batch_result
 
+            if forward_batch.skip_extend_logits_and_sample:
+                from sglang.srt.utils.common import is_pin_memory_available
+
+                device = forward_batch.input_ids.device
+                batch_result.next_token_ids = torch.tensor(
+                    forward_batch.extend_next_prompt_tokens,
+                    dtype=torch.long,
+                    pin_memory=is_pin_memory_available(device),
+                ).to(device, non_blocking=True)
+                return batch_result
+
             # Delay sampling only for normal generation requests.
             # Keep the existing grammar behavior unchanged.
             if (

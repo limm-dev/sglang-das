@@ -819,6 +819,8 @@ class TboForwardBatchPreparer:
                 global_num_tokens_for_logprob_cpu=None,
                 sampling_info=None,
                 # For logits and logprobs post processing, thus we do not care
+                skip_extend_logits_and_sample=False,
+                extend_next_prompt_tokens=None,
                 temperature=None,
                 top_p=None,
                 mm_inputs=None,
