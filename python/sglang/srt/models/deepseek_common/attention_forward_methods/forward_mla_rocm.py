@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
@@ -476,7 +477,11 @@ class DeepseekMLARocmForwardMixin:
 
     def _prepare_lightop_mla(self, batch, latent, positions):
         """Return a plan before skipping KV RMSNorm; no tensors are mutated here."""
-        if _lightop_mla_qcat is None or not self._lightop_fusion_phase_enabled(batch):
+        if (
+            _lightop_mla_qcat is None
+            or not self._lightop_fusion_phase_enabled(batch)
+            or not self.kv_a_layernorm._uses_hip_forward()
+        ):
             return None
         from sglang.srt.layers.attention.dsa.forward_batch_utils import (
             effective_forward_mode,
@@ -675,8 +680,11 @@ class DeepseekMLARocmForwardMixin:
                 use_fused_kv_producer,
             )
 
-            kv_fusion = llama_4_scaling is None and use_fused_kv_producer(
-                self, forward_batch, latent_cache
+            kv_fusion = (
+                llama_4_scaling is None
+                and not torch.compiler.is_compiling()
+                and get_fused_op_backend() is None
+                and use_fused_kv_producer(self, forward_batch, latent_cache)
             )
             if (
                 _lightop_mla_qcat is not None
@@ -695,6 +703,7 @@ class DeepseekMLARocmForwardMixin:
                 and self.use_dsa
                 and not _use_aiter
                 and not q_replicate_active
+                and not self._use_min_latency_q_b_gemm
                 and not dsa_use_prefill_cp(forward_batch)
                 and not mla_use_prefill_cp(forward_batch)
                 and 0 < self.q_lora_rank <= 8192
@@ -715,7 +724,10 @@ class DeepseekMLARocmForwardMixin:
                 and 0 < self.kv_lora_rank <= 8192
                 and self.kv_lora_rank % 16 == 0
                 and packed_qkv.is_contiguous()
+                and packed_qkv.stride(0) >= packed_qkv.shape[1]
                 and packed_qkv.stride(0) % 8 == 0
+                and packed_qkv.shape[1]
+                == self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
                 and self.kv_a_layernorm._can_use_lightop_quant_base(k_nope)
             ):
                 qkv_int8_quant = _get_lightop_mla_qkv_int8_quant()

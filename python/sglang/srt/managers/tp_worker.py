@@ -650,11 +650,16 @@ class TpModelWorker(BaseTpWorker):
                 from sglang.srt.utils.common import is_pin_memory_available
 
                 device = forward_batch.input_ids.device
-                batch_result.next_token_ids = torch.tensor(
-                    forward_batch.extend_next_prompt_tokens,
-                    dtype=torch.long,
-                    pin_memory=is_pin_memory_available(device),
-                ).to(device, non_blocking=True)
+                from sglang.srt.utils.nvtx_utils import profile_range
+
+                with profile_range(
+                    "prefill_skip_intermediate_target_lm_head_and_sample"
+                ):
+                    batch_result.next_token_ids = torch.tensor(
+                        forward_batch.extend_next_prompt_tokens,
+                        dtype=torch.long,
+                        pin_memory=is_pin_memory_available(device),
+                    ).to(device, non_blocking=True)
                 return batch_result
 
             # Delay sampling only for normal generation requests.

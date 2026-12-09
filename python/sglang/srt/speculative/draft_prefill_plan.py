@@ -77,6 +77,7 @@ class DraftPrefillPlan:
         return value.index_select(0, self.local_rows)
 
     def gather(self, value: torch.Tensor) -> torch.Tensor:
+        assert value.shape[0] == self.num_local_queries
         if self.num_queries == 0:
             return value
         from sglang.srt.distributed.device_communicators.pynccl_allocator import (

@@ -2810,6 +2810,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     kv_chunk.prefill_aux_index,
                                     target_rank_registration_info.dst_aux_ptrs,
                                 )
+                            if cp0_only:
+                                from sglang.srt.model_executor.step_span_utils import (
+                                    detailed_annotations_enabled,
+                                )
+
+                                if detailed_annotations_enabled():
+                                    logger.info(
+                                        "step4_cp0_aux room=%s cp_rank=%s sent=%s ret=%s",
+                                        kv_chunk.room,
+                                        self.attn_cp_rank,
+                                        self.attn_cp_rank == 0,
+                                        ret,
+                                    )
                             polls.append(True if ret == 0 else False)
                             dst_ranks_infos.append(
                                 (req.endpoint, req.dst_port, req.room)
