@@ -66,6 +66,7 @@ from sglang.srt.models.deepseek_common.utils import enable_nextn_moe_bf16_cast_t
 from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV3ForCausalLM
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_model, get_parallel, get_spec
+from sglang.srt.speculative.draft_prefill_plan import get_draft_prefill_plan
 from sglang.srt.utils import BumpAllocator, add_prefix, is_cuda, is_npu
 
 
@@ -196,6 +197,66 @@ class DeepseekModelNextN(nn.Module):
         self.shared_head = nn.Module()
         self.shared_head.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
+    def supports_tail_row_quantization(self) -> bool:
+        """Check the loaded GLM draft projections and expert method."""
+        from sglang.srt.runtime_context import get_model
+
+        attn, experts = self.decoder.self_attn, self.decoder.mlp.experts
+        projections = (attn.fused_qkv_a_proj_with_mqa, attn.q_b_proj, attn.o_proj)
+        quant, method = experts.quant_config, experts.quant_method
+        if quant is not None and quant.get_name() == "compressed_tensors":
+            from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+                CompressedTensorsW8A8Fp8,
+                CompressedTensorsW8A8Fp8MoE,
+            )
+
+            scheme = getattr(experts, "scheme", None)
+            return (
+                isinstance(scheme, CompressedTensorsW8A8Fp8MoE)
+                and scheme.weight_quant.strategy == "channel"
+                and not scheme.static_input_scales
+                and all(
+                    isinstance(getattr(p, "scheme", None), CompressedTensorsW8A8Fp8)
+                    and p.scheme.strategy == "channel"
+                    and not p.scheme.is_static_input_scheme
+                    for p in projections
+                )
+            )
+        if quant is None:
+            return (
+                get_model().quantization == "slimquant_w4a8_marlin"
+                and experts.w13_weight.dtype
+                == experts.w2_weight.dtype
+                == torch.bfloat16
+                and all(p.weight.dtype == torch.bfloat16 for p in projections)
+            )
+        if quant.get_name() != "slimquant_w4a8_marlin" or getattr(
+            experts, "use_w4a16_marlin", False
+        ):
+            return False
+
+        from sglang.srt.layers.quantization.slimquant_w4a8_marlin import (
+            CompressedTensorsW8A8Int8MarlinMoEMethod,
+            SlimQuantW4A8Int8AiterMoEMethod,
+            SlimQuantW4A8Int8MarlinMoEMethod,
+            SlimQuantW4A8Int8TritonMoEMethod,
+            _use_int4_w4a8,
+            _use_lightop_w4a8_marlin_moe,
+        )
+
+        # SlimQuant copies the implementation onto a dynamic class.
+        create_weights = type(method).create_weights
+        if create_weights is SlimQuantW4A8Int8MarlinMoEMethod.create_weights:
+            return not getattr(experts, "deprecate_flag", False) or (
+                _use_int4_w4a8 or _use_lightop_w4a8_marlin_moe
+            )
+        return isinstance(
+            method, CompressedTensorsW8A8Int8MarlinMoEMethod
+        ) or create_weights in (
+            SlimQuantW4A8Int8AiterMoEMethod.create_weights,
+            SlimQuantW4A8Int8TritonMoEMethod.create_weights,
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -260,6 +321,7 @@ class DeepseekModelNextN(nn.Module):
 
             # CP-v2 shards/gathers hidden states at the eager-runner boundary.
             cp_v2_active = is_cp_v2_active(forward_batch)
+            prefill_plan = get_draft_prefill_plan(forward_batch)
             use_cp_v1 = (
                 dsa_use_prefill_cp(forward_batch, self.dsa_enable_prefill_cp)
                 or mla_use_prefill_cp(forward_batch, self.mla_enable_prefill_cp)
@@ -284,7 +346,9 @@ class DeepseekModelNextN(nn.Module):
                     zero_allocator,
                     prev_topk_indices=index_topk_share.topk_indices,
                 )
-            if not forward_batch.forward_mode.is_idle():
+            if not forward_batch.forward_mode.is_idle() and (
+                prefill_plan is None or hidden_states.shape[0] > 0
+            ):
                 if residual is not None:
                     hidden_states, _ = self.shared_head.norm(hidden_states, residual)
                 else:
@@ -308,6 +372,7 @@ class DeepseekModelNextN(nn.Module):
                         )
                 elif (
                     cp_v2_active
+                    and prefill_plan is None
                     and index_topk_share.should_publish
                     and topk_indices is not None
                 ):
@@ -320,6 +385,34 @@ class DeepseekModelNextN(nn.Module):
                         topk_indices = cp_gather_after_forward(
                             topk_indices, forward_batch
                         )
+            if (
+                prefill_plan is not None
+                and prefill_plan.num_queries > 0
+                and index_topk_share.should_publish
+            ):
+                from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+                    TopkTransformMethod,
+                )
+                from sglang.srt.model_executor.forward_context import get_attn_backend
+
+                # Normalize the owning rank's ragged KV base before exchanging
+                # compact seed rows. The worker maps these to physical slots.
+                backend = get_attn_backend()
+                if (
+                    backend.use_fused_topk
+                    and backend.get_topk_transform_method(forward_batch.forward_mode)
+                    == TopkTransformMethod.RAGGED
+                ):
+                    bases = prefill_plan.select_local(
+                        backend.forward_metadata.topk_indices_offset
+                    )
+                    topk_indices = torch.where(
+                        topk_indices >= 0, topk_indices - bases[:, None], topk_indices
+                    )
+                    forward_batch.spec_info.dsa_seed_topk_request_relative = True
+                topk_indices = prefill_plan.scatter_requests(
+                    prefill_plan.gather(topk_indices), fill_value=-1
+                )
             index_topk_share.update(topk_indices)
             index_topk_share.publish(seed_rows_gathered=seed_rows_gathered)
         finally:

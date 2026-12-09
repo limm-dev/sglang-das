@@ -53,6 +53,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
+from sglang.srt.speculative.draft_prefill_plan import get_draft_prefill_plan
 from sglang.srt.state_capturer.indexer_topk import (
     maybe_capture_indexer_topk,
 )
@@ -2339,6 +2340,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # MLP-sync can temporarily expose decode/verify/draft batches as
         # EXTEND. Indexer routing must stay tied to the algorithmic mode.
         forward_mode = effective_forward_mode(forward_batch)
+        prefill_plan = get_draft_prefill_plan(forward_batch)
 
         # Determine if should skip topk based on sequence length
         # We can only skip the logits computation if cuda graph is not involved
@@ -2637,6 +2639,33 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 weights = self._apply_q_scale_and_softmax_scale(weights, q_scale)
             else:
                 weights = self._get_logits_head_gate(x_for_gate, q_scale)
+
+        if prefill_plan is not None:
+            # Q/K fusion, quantization and every Index-K store above keep their
+            # original inputs. Only MQA/TopK consume the selected query rows.
+            from dataclasses import replace
+
+            if prefill_plan.num_local_queries == 0:
+                return torch.empty(
+                    (0, self.index_topk), dtype=torch.int32, device=x_meta.device
+                )
+            select = prefill_plan.select_local
+            q_fp8, weights = select(q_fp8), select(weights)
+            attn = metadata.attn_metadata
+            # Keep the full K tables and original ragged offsets.
+            metadata = replace(
+                metadata,
+                attn_metadata=replace(
+                    attn,
+                    dsa_extend_seq_lens_list=prefill_plan.local_query_lens,
+                    dsa_seqlens_expanded=select(attn.dsa_seqlens_expanded),
+                    topk_indices_offset=select(attn.topk_indices_offset),
+                    indexer_k_start_end=tuple(
+                        select(t) for t in attn.indexer_k_start_end
+                    ),
+                    token_to_batch_idx=select(attn.token_to_batch_idx),
+                ),
+            )
 
         if _is_cuda or _is_hip:
             # In piecewise/breakable CUDA graph, any access to seq_lens_cpu

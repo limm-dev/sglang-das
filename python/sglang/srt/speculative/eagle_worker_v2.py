@@ -87,6 +87,10 @@ from sglang.srt.speculative.adaptive_runtime_state import (
     SpecRuntimeState,
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
+from sglang.srt.speculative.draft_prefill_plan import (
+    get_draft_prefill_plan,
+    maybe_plan_draft_prefill,
+)
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
@@ -1010,9 +1014,22 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             next_token_ids: Next token ids generated from the target forward.
         """
         # Construct input_ids
+        prefill_plan = maybe_plan_draft_prefill(
+            batch,
+            self.draft_runner,
+            topk=self.topk,
+            hidden_before_norm=self.need_hidden_states_before_norm,
+        )
         if not batch.forward_mode.is_idle():
-            # Chunked-prefill-aware tail tokens (see PR #26329).
-            tail_tokens = _eagle_prefill_tail_tokens(batch, next_token_ids)
+            if prefill_plan is None:
+                tail_tokens = _eagle_prefill_tail_tokens(batch, next_token_ids)
+            else:
+                tail_tokens = next_token_ids.to(batch.input_ids.dtype)
+                if prefill_plan.num_queries < len(prefill_plan.complete):
+                    tail_tokens = tail_tokens.clone()
+                    for i, token in enumerate(prefill_plan.next_prompt_tokens):
+                        if token is not None:
+                            tail_tokens[i : i + 1].fill_(token)
             new_input_ids = torch.empty_like(batch.input_ids)
             pt = 0
             for i, extend_len in enumerate(batch.extend_lens):
@@ -1032,6 +1049,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if cp_sharded_eagle_hidden is not None
                 else target_hidden_states
             ),
+            prefill_plan=prefill_plan,
             # draft mode is same with decode mode, only 1 token per req
             num_tokens_per_req=1,
             num_tokens_for_logprob_per_req=1,
@@ -1056,6 +1074,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if mm_input_embeds is not None:
             forward_batch.mm_input_embeds = mm_input_embeds
 
+        prefill_plan = get_draft_prefill_plan(forward_batch)
+
         # Seed the first draft-decode loop from each request's last prefill
         # position. Gather last-per-req before the copy (prefill can be long).
         seed_from_extend = (
@@ -1068,8 +1088,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 self._get_dsa_extend_topk_buf(bs)
             )
             forward_batch.spec_info.dsa_seed_topk_select = (
-                torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1
-            ).long()
+                (torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1).long()
+                if prefill_plan is None
+                else None
+            )
+            if prefill_plan is not None:
+                forward_batch.spec_info.dsa_seed_topk_capture.fill_(-1)
 
         canary_ctx = (
             context_tuple(
@@ -1094,10 +1118,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             request_relative = getattr(
                 forward_batch.spec_info, "dsa_seed_topk_request_relative", False
             )
-            if request_relative or (
-                getattr(backend, "use_fused_topk", False)
-                and backend.get_topk_transform_method(forward_batch.forward_mode)
-                == TopkTransformMethod.RAGGED
+            if (prefill_plan is None or prefill_plan.num_queries > 0) and (
+                request_relative
+                or (
+                    getattr(backend, "use_fused_topk", False)
+                    and backend.get_topk_transform_method(forward_batch.forward_mode)
+                    == TopkTransformMethod.RAGGED
+                )
             ):
                 # Draft decode needs physical slots, including shared prefixes.
                 valid = prefill_dsa_topk >= 0
@@ -1116,25 +1143,36 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Assemble the next-iter draft spec_info from the extend output.
         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-        probs = renorm_draft_probs(
-            logits_output.next_token_logits,
-            batch.sampling_info,
-            use_rejection_sampling,
-        )
-        if use_rejection_sampling:
-            topk_p, topk_index = fast_sample(probs, num_samples=1)
+        probs = None
+        if prefill_plan is not None and prefill_plan.num_queries == 0:
+            topk_p = logits_output.next_token_logits.new_empty((0, self.topk))
+            topk_index = next_token_ids.new_empty((0, self.topk), dtype=torch.int64)
         else:
-            topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
-        return EagleDraftInput(
+            probs = renorm_draft_probs(
+                logits_output.next_token_logits,
+                batch.sampling_info,
+                use_rejection_sampling,
+            )
+            if use_rejection_sampling:
+                topk_p, topk_index = fast_sample(probs, num_samples=1)
+            else:
+                topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
+        hidden_states = logits_output.hidden_states
+        if prefill_plan is not None:
+            topk_p = prefill_plan.scatter_requests(topk_p)
+            topk_index = prefill_plan.scatter_requests(topk_index)
+            hidden_states = prefill_plan.scatter_requests(hidden_states)
+        draft_input = EagleDraftInput(
             topk_p=topk_p,
             topk_index=topk_index,
             draft_probs=probs if use_rejection_sampling else None,
-            hidden_states=logits_output.hidden_states,
+            hidden_states=hidden_states,
             bonus_tokens=next_token_ids,
             num_tokens_per_req=1,
             num_tokens_for_logprob_per_req=1,
             dsa_topk_indices=prefill_dsa_topk,
         )
+        return draft_input, prefill_plan.complete if prefill_plan is not None else None
 
     def _get_dsa_extend_topk_buf(self, num_tokens: int) -> torch.Tensor:
         """Lazily-grown int32 [num_tokens, index_topk] eager draft-extend seed buffer."""
@@ -1485,14 +1523,15 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 cp_sharded_eagle_hidden = getattr(
                     batch_output.logits_output, "cp_sharded_eagle_hidden", None
                 )
-                batch_output.next_draft_input = (
-                    self.draft_worker._draft_extend_for_prefill(
-                        batch,
-                        batch_output.logits_output.hidden_states,
-                        batch_output.next_token_ids,
-                        batch_output.logits_output.mm_input_embeds,
-                        cp_sharded_eagle_hidden=cp_sharded_eagle_hidden,
-                    )
+                (
+                    batch_output.next_draft_input,
+                    batch_output.prefill_output_valid,
+                ) = self.draft_worker._draft_extend_for_prefill(
+                    batch,
+                    batch_output.logits_output.hidden_states,
+                    batch_output.next_token_ids,
+                    batch_output.logits_output.mm_input_embeds,
+                    cp_sharded_eagle_hidden=cp_sharded_eagle_hidden,
                 )
                 if cp_sharded_eagle_hidden is not None:
                     batch_output.logits_output.cp_sharded_eagle_hidden = None

@@ -95,6 +95,7 @@ class GenerationBatchResult:
     next_draft_input: Optional[EagleDraftInput] = None
     prefill_draft_input_cpu: Optional[EagleDraftInput] = None
     prefill_draft_cpu_rows: Optional[dict[int, int]] = None
+    prefill_output_valid: Optional[tuple[bool, ...]] = None
 
     # Refs the worker wants scheduler to keep alive for the same 2-iter window
     # as batch_record_buf. Used for cross-stream tensor lifetime (e.g. a spec

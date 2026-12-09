@@ -2414,11 +2414,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.draft_prefill_complete = None
         self.draft_prefill_next_prompt_tokens = None
         self.skip_extend_logits_and_sample = False
-        if (
+        skip_intermediate = (
             envs.SGLANG_PREFILL_SKIP_INTERMEDIATE_LM_HEAD.get()
-            and self.forward_mode == ForwardMode.EXTEND
-            and self.spec_algorithm.is_eagle()
-            and not self.spec_algorithm.is_frozen_kv_mtp()
             and not self.is_prefill_only
             and reqs
             and all(
@@ -2428,6 +2425,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 and r.sampling_params.top_k <= 1
                 for r in reqs
             )
+        )
+        if (
+            self.forward_mode == ForwardMode.EXTEND
+            and self.spec_algorithm.is_eagle()
+            and not self.spec_algorithm.is_frozen_kv_mtp()
+            and (skip_intermediate or envs.SGLANG_GLM_DRAFT_PREFILL_TAIL_ROWS.get())
         ):
             fill_ids = [r.full_untruncated_fill_ids for r in reqs]
             self.draft_prefill_complete = tuple(
@@ -2441,7 +2444,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 )
                 for ids, end in zip(fill_ids, seq_lens, strict=True)
             )
-            self.skip_extend_logits_and_sample = all(
+            self.skip_extend_logits_and_sample = skip_intermediate and all(
                 token is not None for token in self.draft_prefill_next_prompt_tokens
             )
         extend_logprob_start_lens = [

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -2545,6 +2545,26 @@ class DeepseekSparseAttnBackend(
         )
         q_all = None
         kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+
+        from sglang.srt.speculative.draft_prefill_plan import get_draft_prefill_plan
+
+        prefill_plan = get_draft_prefill_plan(forward_batch)
+        if prefill_plan is not None:
+            # Resolve the shared KV buffer before any rank skips attention.
+            if prefill_plan.num_local_queries == 0:
+                return q.new_empty((0, layer.tp_q_head_num * layer.v_head_dim))
+            q = prefill_plan.select_local(q)
+            if q_rope is not None:
+                q_rope = prefill_plan.select_local(q_rope)
+            metadata = replace(
+                metadata,
+                dsa_cache_seqlens_int32=prefill_plan.select_local(
+                    metadata.dsa_cache_seqlens_int32
+                ),
+                topk_indices_offset=prefill_plan.select_local(
+                    metadata.topk_indices_offset
+                ),
+            )
 
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
