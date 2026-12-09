@@ -389,6 +389,7 @@ class DeepseekModelNextN(nn.Module):
                 prefill_plan is not None
                 and prefill_plan.num_queries > 0
                 and index_topk_share.should_publish
+                and topk_indices is not None
             ):
                 from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
                     TopkTransformMethod,
