@@ -98,6 +98,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    all_reduce_cpu_flags,
     get_dsa_seed_metadata_dim,
     prepare_abort,
     resolve_disagg_metadata_config,
@@ -1562,6 +1563,14 @@ class Scheduler(
                 pp_size=self.ps.pp_size,
                 transfer_backend=self.transfer_backend,
             )
+            self.pd_hidden_capture_disabled = False
+            if self.ps.attn_dp_size == 1 and self.server_args.dp_size == 1:
+                (supports_pd_hidden,) = all_reduce_cpu_flags(
+                    [self.disagg_prefill_bootstrap_queue.supports_pd_hidden_transfer],
+                    (self.attn_cp_cpu_group,),
+                    torch.distributed.ReduceOp.MAX,
+                )
+                self.pd_hidden_capture_disabled = not supports_pd_hidden
             # The prefill requests that are in the middle of kv sending
             self.disagg_prefill_inflight_queue: List[Req] = []
             # Requests with a sent chunk that are not yet on the inflight queue.
@@ -3916,6 +3925,7 @@ class Scheduler(
 
         # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            batch.pd_hidden_capture_disabled = self.pd_hidden_capture_disabled
             for req in batch.reqs:
                 self.maybe_send_cached_prefix_chunk(req)
 
@@ -3960,6 +3970,14 @@ class Scheduler(
                         batch_result = self.model_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
+                        if (
+                            self.disaggregation_mode == DisaggregationMode.PREFILL
+                            and batch.forward_mode.is_extend()
+                        ):
+                            batch_result.kv_write_done_event = (
+                                self.device_module.Event()
+                            )
+                            batch_result.kv_write_done_event.record(self.forward_stream)
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters

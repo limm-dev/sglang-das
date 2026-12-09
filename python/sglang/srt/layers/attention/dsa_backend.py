@@ -1493,6 +1493,7 @@ class DeepseekSparseAttnBackend(
                 topk_indices_offset = torch.repeat_interleave(
                     cu_seqlens_k[:-1],
                     extend_seq_lens,
+                    output_size=sum(extend_seq_lens_cpu),
                 )
         else:
             assert False, f"Unsupported {forward_mode = }"

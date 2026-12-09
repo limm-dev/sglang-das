@@ -1189,6 +1189,7 @@ class Req(ReqDllmMixin):
         # This is because kv is not ready in `process_prefill_chunk`.
         # We use `tmp_end_idx` to store the end index of the kv cache to send.
         self.tmp_end_idx: int = -1
+        self.kv_write_done_event: Optional[torch.cuda.Event] = None
         # Decode-side cached-prefix length; base of the staging chunk grid
         # (start_send_idx starts here but advances with every send).
         # None until bootstrap pops it off the sender: the prefill bootstrap
@@ -2165,6 +2166,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     spec_algorithm: SpeculativeAlgorithm = None
 
     # Whether to return hidden states
+    pd_hidden_capture_disabled: bool = False
     return_hidden_states: bool = False
     return_hidden_states_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
 
