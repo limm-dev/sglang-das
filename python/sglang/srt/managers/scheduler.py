@@ -4005,12 +4005,27 @@ class Scheduler(
                         batch_result.copy_done = self.device_module.Event()
                         if batch_result.delay_sample_func is None:
                             self._relay_forward_payload(future_indices, batch_result)
+                            prefill_handoff_rows = ()
+                            if (
+                                batch_result.kv_write_done_event is not None
+                                and batch.spec_algorithm.is_eagle()
+                                and batch_result.next_draft_input is not None
+                            ):
+                                # chunked_req captures this forward's unfinished
+                                # row even while earlier results are still queued.
+                                prefill_handoff_rows = tuple(
+                                    i
+                                    for i, req in enumerate(batch.reqs)
+                                    if req is not batch.chunked_req
+                                    and not req.finished()
+                                )
                             if _is_hip:
                                 # Cross-stream sync costs more than the tiny D2H it
                                 # overlaps.
                                 batch_result.copy_to_cpu(
                                     return_logprob=batch.return_logprob,
                                     return_hidden_states=batch.return_hidden_states,
+                                    prefill_handoff_rows=prefill_handoff_rows,
                                 )
                             else:
                                 # Result D2H on copy_stream overlaps the next forward
@@ -4021,6 +4036,7 @@ class Scheduler(
                                     batch_result.copy_to_cpu(
                                         return_logprob=batch.return_logprob,
                                         return_hidden_states=batch.return_hidden_states,
+                                        prefill_handoff_rows=prefill_handoff_rows,
                                     )
                         else:
                             batch_result.future_indices = future_indices

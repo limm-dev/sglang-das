@@ -93,6 +93,8 @@ class GenerationBatchResult:
 
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[EagleDraftInput] = None
+    prefill_draft_input_cpu: Optional[EagleDraftInput] = None
+    prefill_draft_cpu_rows: Optional[dict[int, int]] = None
 
     # Refs the worker wants scheduler to keep alive for the same 2-iter window
     # as batch_record_buf. Used for cross-stream tensor lifetime (e.g. a spec
@@ -119,7 +121,13 @@ class GenerationBatchResult:
         return isinstance(self.next_token_ids, torch.Tensor)
 
     @torch.profiler.record_function("copy_result_to_cpu")
-    def copy_to_cpu(self, return_logprob: bool, return_hidden_states: bool = True):
+    def copy_to_cpu(
+        self,
+        return_logprob: bool,
+        return_hidden_states: bool = True,
+        *,
+        prefill_handoff_rows: tuple[int, ...] = (),
+    ):
         """Copy tensors to CPU in overlap scheduling.
         Only the tensors which are needed for processing results are copied,
         e.g., next_token_ids, logits outputs
@@ -178,6 +186,38 @@ class GenerationBatchResult:
         ):
             if holder is not None:
                 holder.map_device_tensors(_async_d2h)
+
+        draft = self.next_draft_input
+        if prefill_handoff_rows and draft is not None:
+            self.prefill_draft_cpu_rows = {
+                row: i for i, row in enumerate(prefill_handoff_rows)
+            }
+            first, last = prefill_handoff_rows[0], prefill_handoff_rows[-1]
+            rows = None
+            if last - first + 1 != len(prefill_handoff_rows):
+                rows = torch.tensor(
+                    prefill_handoff_rows,
+                    dtype=torch.long,
+                    pin_memory=draft.topk_p.is_cuda,
+                ).to(draft.topk_p.device, non_blocking=True)
+
+            def copy_handoff_rows(tensor: Optional[torch.Tensor]):
+                if tensor is None:
+                    return None
+                selected = (
+                    tensor[first : last + 1]
+                    if rows is None
+                    else tensor.index_select(0, rows)
+                )
+                return _async_d2h(selected)
+
+            self.prefill_draft_input_cpu = dataclasses.replace(
+                draft,
+                topk_p=copy_handoff_rows(draft.topk_p),
+                topk_index=copy_handoff_rows(draft.topk_index),
+                hidden_states=copy_handoff_rows(draft.hidden_states),
+                dsa_topk_indices=copy_handoff_rows(draft.dsa_topk_indices),
+            )
 
         self.copy_auxiliary_output_to_cpu()
 

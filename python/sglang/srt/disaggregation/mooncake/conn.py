@@ -2790,12 +2790,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 break
 
                         if kv_chunk.is_last_chunk:
-                            # Only the last chunk we need to send the aux data
-                            ret = self.send_aux(
-                                req,
-                                kv_chunk.prefill_aux_index,
-                                target_rank_registration_info.dst_aux_ptrs,
+                            # With one source TP/PP/DP lane, each real receiver
+                            # advertises the same Aux slot to every source CP rank,
+                            # including CP0. All ranks still send terminal status.
+                            cp0_only = (
+                                envs.SGLANG_DISAGG_CP0_ONLY_AUX.get()
+                                and self.enable_all_cp_ranks_for_transfer
+                                and self.attn_cp_size > 1
+                                and self.attn_tp_size == 1
+                                and self.pp_size == 1
+                                and self.attn_dp_size == 1
+                                and self.system_dp_size == 1
+                                and target_rank_registration_info.dst_dcp_size == 1
                             )
+                            ret = 0
+                            if not cp0_only or self.attn_cp_rank == 0:
+                                ret = self.send_aux(
+                                    req,
+                                    kv_chunk.prefill_aux_index,
+                                    target_rank_registration_info.dst_aux_ptrs,
+                                )
                             polls.append(True if ret == 0 else False)
                             dst_ranks_infos.append(
                                 (req.endpoint, req.dst_port, req.room)
@@ -3405,6 +3419,33 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
     def set_source_event(self, source_event) -> None:
         self._source_event = source_event
 
+    def can_omit_final_dsa_state(self, start: int, end: int, input_len: int) -> bool:
+        page_size = self.kv_mgr.kv_args.page_size
+        if (
+            not self.stream_dsa_index_k
+            or start % page_size
+            or self.curr_idx != start // page_size
+            or end != input_len
+            or self.num_kv_indices != (end + page_size - 1) // page_size
+        ):
+            return False
+
+        peers = self.kv_mgr.transfer_infos.get(self.bootstrap_room, {})
+        if not peers or any(peer.is_dummy for peer in peers.values()):
+            return False
+        consumers = []
+        for session, peer in peers.items():
+            registered = self.kv_mgr.decode_kv_args_table.get(session)
+            if registered is None or registered.registration_error is not None:
+                return False
+            dst_types = registered.dst_state_types or self.kv_mgr.kv_args.state_types
+            if StateType.DSA in dst_types:
+                consumers.append(peer)
+        return bool(consumers) and all(
+            peer.stream_dsa_index_k and len(peer.dst_kv_indices) == self.num_kv_indices
+            for peer in consumers
+        )
+
     def set_pd_hidden_chunk_meta(
         self,
         hidden_start: int,
@@ -3496,6 +3537,13 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
                 ),
             )
         self._record_transfer_indices(kv_indices, state_indices)
+        if is_last_chunk and self.stream_dsa_index_k and state_indices:
+            self._transfer_num_state_indices += self.num_kv_indices * sum(
+                state_type == StateType.DSA and indices is None
+                for state_type, indices in zip(
+                    self.kv_mgr.kv_args.state_types, state_indices, strict=True
+                )
+            )
 
     def poll(self) -> KVPoll:
         if self.conclude_state is None:
